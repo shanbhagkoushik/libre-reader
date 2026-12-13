@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Stats Screen -->
+    <string name="stats_screen_title">Reading Statistics</string>
+    <string name="stats_loading">Loading statistics...</string>
+    <string name="stats_error">Failed to load statistics</string>
+    <string name="stats_retry">Retry</string>
+    <string name="stats_export">Export</string>
+    <string name="stats_export_json">JSON</string>
+    <string name="stats_export_csv">CSV</string>
+    <string name="stats_share">Share</string>
+    <string name="stats_refresh">Refresh</string>
+
+    <!-- Stat Cards -->
+    <string name="stat_books">Books</string>
+    <string name="stat_completed">Completed</string>
+    <string name="stat_pages">Pages</string>
+    <string name="stat_time">Time</string>
+    <string name="stat_streak">Streak</string>
+    <string name="stat_pace">Pace</string>
+    <string name="stat_longest_streak">Longest: %1$d days</string>
+
+    <!-- Sections -->
+    <string name="section_reading_activity">Reading Activity</string>
+    <string name="section_yearly_breakdown">Yearly Breakdown</string>
+    <string name="section_genres">Genres</string>
+    <string name="section_pace_trend">Reading Pace Trend</string>
+    <string name="section_recent_books">Recent Books</string>
+
+    <!-- Yearly Stats -->
+    <string name="yearly_books">Books</string>
+    <string name="yearly_completed">Completed</string>
+    <string name="yearly_pages">Pages</string>
+    <string name="yearly_time">Time</string>
+    <string name="yearly_streak">Streak</string>
+    <string name="yearly_avg_wpm">Avg WPM</string>
+
+    <!-- Genre Stats -->
+    <string name="genre_reading_time">Reading time</string>
+
+    <!-- Pace Trend -->
+    <string name="pace_sessions">sessions tracked</string>
+
+    <!-- Recent Books -->
+    <string name="recent_books_count">Last %1$d books read</string>
+    <string name="book_finished">Finished</string>
+    <string name="book_minutes">%1$d min</string>
+
+    <!-- Export -->
+    <string name="export_title">Export Statistics</string>
+    <string name="export_choose_format">Choose export format</string>
+    <string name="export_complete">Export Complete</string>
+    <string name="export_complete_message">Statistics exported as %1$s</string>
+    <string name="export_share_prompt">Would you like to share this file?</string>
+
+    <!-- Heatmap -->
+    <string name="heatmap_no_data">No reading activity</string>
+    <string name="heatmap_tooltip_date">%1$s</string>
+    <string name="heatmap_tooltip_minutes">Minutes: %1$d</string>
+    <string name="heatmap_tooltip_pages">Pages: %1$d</string>
+    <string name="heatmap_tooltip_sessions">Sessions: %1$d</string>
+    <string name="heatmap_tooltip_books">Books Finished: %1$d</string>
+    <string name="no_reading_data">No reading data available for this year</string>
+
+    <!-- Empty States -->
+    <string name="empty_no_yearly_data">No yearly data available</string>
+    <string name="empty_no_genre_data">No genre data available</string>
+    <string name="empty_no_pace_data">No pace data available</string>
+    <string name="empty_no_recent_books">No recent books</string>
+</resources>

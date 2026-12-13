@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="76dp"
+    android:viewportWidth="64"
+    android:viewportHeight="76">
+    <path
+        android:pathData="M32 72V16Z"
+        android:fillColor="#000000" />
+    <path
+        android:pathData="M32 72V16"
+        android:fillColor="#00000000"
+        android:strokeColor="#355A49"
+        android:strokeWidth="3" />
+    <path
+        android:pathData="M32 40C16 40 9.33333 32 12 16C26.6667 16 33.3333 24 32 40ZM32 54C47.3333 54 55.3333 46 56 30C40 30 32 38 32 54ZM32 24C22.6667 14.6667 22.6667 6.66667 32 0C41.3333 6.66667 41.3333 14.6667 32 24Z"
+        android:fillColor="#7F977E" />
+</vector>

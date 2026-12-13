@@ -1,0 +1,64 @@
+# Gradle
+.gradle/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# Local machine configuration & secrets
+local.properties
+build-cache.properties
+.env
+.env.*
+*.pem
+*.key
+
+# Documentation, prompts, notes, and sample media
+README*
+readme*
+*.md
+*.txt
+*.prompt
+*prompt*
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.epub
+*.pdf
+
+# IDE
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Android build artifacts & signing keys
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.jks
+*.keystore
+*.ks
+*.pk8
+*.p12
+
+# Coverage & profiling
+*.ec
+*.exec
+coverage/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Backup files
+gradle/libs.versions.toml.bak

@@ -1,0 +1,2568 @@
+package com.reader.app.features.reader.ui
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.util.Log
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import com.reader.app.core.model.BookEntity
+import com.reader.app.core.model.ReadingProgressEntity
+import com.reader.app.data.repository.BookRepository
+import com.reader.app.data.repository.ReadingProgressRepository
+import com.reader.app.features.reader.epub.ReaderFileResolver
+import com.reader.app.ui.theme.LibreAppearanceMode
+import com.reader.app.ui.theme.LibrePageTheme
+import com.reader.app.ui.theme.LibrePalette
+import com.reader.app.ui.theme.LibreTextStyles
+import com.reader.app.ui.theme.LibreThemeController
+import com.reader.app.ui.theme.LocalLibrePalette
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import javax.inject.Inject
+
+data class ReaderTextSelection(
+    val cfiRange: String,
+    val cfiStart: String,
+    val cfiEnd: String,
+    val selectedText: String,
+    val chapterIndex: Int,
+)
+
+internal fun buildEpubCfiRange(start: String, end: String): String? {
+    fun unwrap(value: String): String? {
+        val trimmed = value.trim()
+        return if (trimmed.startsWith("epubcfi(") && trimmed.endsWith(")")) {
+            trimmed.substring("epubcfi(".length, trimmed.length - 1)
+                .takeIf { it.contains('!') && it.contains('/') }
+        } else {
+            null
+        }
+    }
+
+    val startPath = unwrap(start) ?: return null
+    val endPath = unwrap(end) ?: return null
+    if (startPath.substringBefore('!') != endPath.substringBefore('!')) return null
+    return "epubcfi($startPath,$endPath)"
+}
+
+data class ReaderAnnotationMark(
+    val id: String,
+    val cfiRange: String,
+    val color: String,
+    val underline: Boolean,
+)
+
+enum class ReaderAnnotationKind {
+    HIGHLIGHT,
+    NOTE,
+    UNDERLINE,
+}
+
+data class ReaderAnnotationDraft(
+    val kind: ReaderAnnotationKind,
+    val colorValue: Int,
+    val noteText: String,
+)
+
+data class ReaderState(
+    val book: BookEntity? = null,
+    val progress: ReadingProgressEntity? = null,
+    val error: String? = null,
+)
+
+internal data class EpubPosition(
+    val chapterIndex: Int,
+    val chapterProgress: Float,
+    val chapterCount: Int,
+    val currentCfi: String,
+    val pageIndex: Int = 0,
+    val pageCount: Int = 1,
+    val visibleSnippet: String = "",
+) {
+    val overallProgress: Float
+        get() = overallEpubProgress(chapterIndex, chapterProgress, chapterCount)
+}
+
+internal fun overallEpubProgress(
+    chapterIndex: Int,
+    chapterProgress: Float,
+    chapterCount: Int,
+): Float {
+    if (chapterCount <= 0) return 0f
+    val safeChapter = chapterIndex.coerceIn(0, chapterCount - 1)
+    val safeProgress = chapterProgress.coerceIn(0f, 1f)
+    return ((safeChapter + safeProgress) / chapterCount).coerceIn(0f, 1f)
+}
+
+internal fun restoredEpubPageIndex(progress: Float, pageCount: Int): Int {
+    val safePageCount = pageCount.coerceAtLeast(1)
+    return (progress.coerceIn(0f, 1f) * (safePageCount - 1)).toInt()
+}
+
+internal fun readerThemeFromStored(value: Int): String = when (value) {
+    1 -> "Quiet"
+    2 -> "Paper"
+    3 -> "Parchment"
+    4 -> "Midnight"
+    5 -> "Sage"
+    6 -> "Slate"
+    7 -> "Sepia"
+    8 -> "Chalk"
+    else -> "Original"
+}
+
+internal fun storedReaderTheme(value: String): Int = when (value) {
+    "Quiet" -> 1
+    "Paper" -> 2
+    "Parchment" -> 3
+    "Midnight" -> 4
+    "Sage" -> 5
+    "Slate" -> 6
+    "Sepia" -> 7
+    "Chalk" -> 8
+    else -> 0
+}
+
+internal fun readerFontSizeFromScale(scale: Float): Float =
+    (scale.coerceIn(0.75f, 1.5f) * 16f).coerceIn(12f, 24f)
+
+internal fun readerFontScaleFromSize(size: Float): Float =
+    size.coerceIn(12f, 24f) / 16f
+
+internal fun clampReaderZoomScale(scale: Float): Float =
+    scale.coerceIn(0.75f, 4.0f)
+
+internal fun computePaginatedPageCount(contentSpanPx: Float, viewportWidthPx: Float): Int {
+    val safeViewport = viewportWidthPx.coerceAtLeast(1f)
+    val adjusted = (contentSpanPx - 2f).coerceAtLeast(1f)
+    return ceil((adjusted / safeViewport).toDouble()).toInt().coerceAtLeast(1)
+}
+
+/**
+ * Prepares raw EPUB XHTML/HTML so WebView renders with a mobile `device-width` viewport
+ * instead of Android WebView's 980px fallback desktop viewport, while keeping `<body>` DOM
+ * child indices untouched for full EPUB CFI compatibility.
+ */
+internal fun prepareEpubChapterHtml(rawHtml: String): String {
+    val withoutXmlDecl = rawHtml.replaceFirst(
+        Regex("""^\s*<\?xml[^>]*\?>""", RegexOption.IGNORE_CASE),
+        "",
+    )
+    val withoutOldViewport = withoutXmlDecl.replace(
+        Regex("""<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*/?>""", RegexOption.IGNORE_CASE),
+        "",
+    )
+    val viewportTag =
+        """<meta id="__libre_viewport" name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no" />"""
+
+    val headRegex = Regex("""<head(\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+    val headMatch = headRegex.find(withoutOldViewport)
+    if (headMatch != null) {
+        return withoutOldViewport.replaceRange(headMatch.range, "${headMatch.value}$viewportTag")
+    }
+
+    val htmlRegex = Regex("""<html(\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+    val htmlMatch = htmlRegex.find(withoutOldViewport)
+    if (htmlMatch != null) {
+        return withoutOldViewport.replaceRange(htmlMatch.range, "${htmlMatch.value}<head>$viewportTag</head>")
+    }
+
+    return "<!DOCTYPE html><html><head>$viewportTag</head><body>$withoutOldViewport</body></html>"
+}
+
+@HiltViewModel
+class ReaderViewModel @Inject constructor(
+    private val bookRepository: BookRepository,
+    private val progressRepository: ReadingProgressRepository,
+) : ViewModel() {
+    private val _state = MutableStateFlow(ReaderState())
+    val state: StateFlow<ReaderState> = _state
+
+    fun load(assetId: String) {
+        if (_state.value.book?.assetId == assetId) return
+        viewModelScope.launch {
+            val book = bookRepository.getByAssetId(assetId)
+            if (book == null) {
+                _state.value = ReaderState(error = "Book not found")
+                return@launch
+            }
+            val progress = progressRepository.getByAssetId(assetId)
+                ?: ReadingProgressEntity.create(assetId).also { progressRepository.insert(it) }
+            val repairedProgress = if (
+                !book.isPdf &&
+                progress.completionPercentage > 0 &&
+                progress.currentCfi.isBlank() &&
+                progress.currentChapter == 0 &&
+                progress.chapterProgress <= 0f
+            ) {
+                progressRepository.updatePosition(
+                    assetId = assetId,
+                    cfi = "",
+                    chapter = 0,
+                    chapterProgress = 0f,
+                    completion = 0,
+                    sessionTime = 0,
+                )
+                progress.copy(completionPercentage = 0)
+            } else {
+                progress
+            }
+            _state.value = ReaderState(book = book, progress = repairedProgress)
+            progressRepository.incrementSessionCount(assetId)
+        }
+    }
+
+    fun saveEpubProgress(
+        assetId: String,
+        chapterIndex: Int,
+        chapterProgress: Float,
+        chapterCount: Int,
+        currentCfi: String,
+        sessionSeconds: Long,
+    ) {
+        viewModelScope.launch {
+            val safeChapterCount = chapterCount.coerceAtLeast(1)
+            val safeChapter = chapterIndex.coerceIn(0, safeChapterCount - 1)
+            val safeChapterProgress = chapterProgress.coerceIn(0f, 1f)
+            val fraction = overallEpubProgress(safeChapter, safeChapterProgress, safeChapterCount)
+            val completion = if (fraction >= 1f) 100 else floor(fraction * 100f).toInt().coerceAtMost(99)
+            progressRepository.updatePosition(
+                assetId = assetId,
+                cfi = currentCfi,
+                chapter = safeChapter,
+                chapterProgress = safeChapterProgress,
+                completion = completion,
+                sessionTime = sessionSeconds,
+            )
+            bookRepository.updateReadingProgress(assetId, completion / 100f)
+        }
+    }
+
+    fun savePdfProgress(assetId: String, page: Int, totalPages: Int, sessionSeconds: Long) {
+        viewModelScope.launch {
+            val safeTotal = totalPages.coerceAtLeast(1)
+            val safePage = page.coerceIn(0, safeTotal - 1)
+            val completion = if (safeTotal <= 1) 100 else ((safePage + 1) * 100 / safeTotal)
+            progressRepository.updatePdfPosition(assetId, safePage, safeTotal, completion, sessionSeconds)
+            bookRepository.updateReadingProgress(assetId, completion / 100f)
+        }
+    }
+
+    fun saveReaderPreferences(
+        assetId: String,
+        fontSize: Float,
+        theme: String,
+        lineSpacing: Float,
+        marginDp: Int = 28,
+        scrollMode: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            progressRepository.updateReadingPreferences(
+                assetId = assetId,
+                mode = if (scrollMode) ReadingProgressEntity.MODE_SCROLL else ReadingProgressEntity.MODE_PAGINATED,
+                fontScale = readerFontScaleFromSize(fontSize),
+                theme = storedReaderTheme(theme),
+                lineSpacing = lineSpacing.coerceIn(1f, 2.5f),
+                margin = marginDp,
+            )
+        }
+    }
+}
+
+@Composable
+fun ReaderScreen(
+    assetId: String,
+    onClose: () -> Unit,
+    onAnnotationsClick: () -> Unit = {},
+    onCreateAnnotation: suspend (ReaderTextSelection, ReaderAnnotationDraft) -> Unit = { _, _ -> },
+    onCreatePdfAnnotation: suspend (Int, String?) -> Unit = { _, _ -> },
+    onCreateEpubBookmark: suspend (Int, String, String) -> Unit = { _, _, _ -> },
+    onDeleteAnnotation: suspend (String) -> Unit = {},
+    bookmarks: List<ReaderBookmarkItem> = emptyList(),
+    highlights: List<ReaderHighlightItem> = emptyList(),
+    annotationJumpRequest: String = "",
+    onAnnotationJumpHandled: () -> Unit = {},
+    annotationMarks: List<ReaderAnnotationMark> = emptyList(),
+    viewModel: ReaderViewModel = hiltViewModel(),
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val globalPalette = LocalLibrePalette.current
+    val appearanceMode by LibreThemeController.appearanceMode.collectAsState()
+    val readerPreferences = remember(context) {
+        context.getSharedPreferences("reader_preferences", Context.MODE_PRIVATE)
+    }
+    val coroutineScope = rememberCoroutineScope()
+
+    var settings by remember {
+        mutableStateOf(
+            ReaderTypographySettings(
+                pageTheme = if (globalPalette.isDark) LibrePageTheme.MIDNIGHT else LibrePageTheme.PARCHMENT
+            )
+        )
+    }
+    var preferencesLoaded by remember { mutableStateOf(false) }
+
+    // Reading position states
+    var pdfPage by remember { mutableIntStateOf(0) }
+    var epubProgress by remember { mutableFloatStateOf(0f) }
+    var epubChapterIndex by remember { mutableIntStateOf(0) }
+    var epubPageInChapter by remember { mutableIntStateOf(0) }
+    var epubPagesInChapter by remember { mutableIntStateOf(1) }
+    var currentEpubCfi by remember { mutableStateOf("") }
+    var currentVisibleSnippet by remember { mutableStateOf("") }
+    var chapterTitles by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    // Navigation & jump requests
+    var requestedChapter by remember { mutableIntStateOf(-1) }
+    var chapterNavigationRequest by remember { mutableIntStateOf(0) }
+    var localJumpRequest by remember { mutableStateOf("") }
+    var searchText by remember { mutableStateOf("") }
+    var searchRequest by remember { mutableIntStateOf(0) }
+
+    // Zoom state
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var targetZoomCommand by remember { mutableFloatStateOf(1f) }
+    var zoomCommandToken by remember { mutableIntStateOf(0) }
+
+    // Overlays & sheets
+    var showDock by remember { mutableStateOf(false) }
+    var showInsideBookSheet by remember { mutableStateOf(false) }
+    var insideBookInitialTab by remember { mutableIntStateOf(0) }
+    var insideBookInitialQuery by remember { mutableStateOf("") }
+    var showReadingSettingsSheet by remember { mutableStateOf(false) }
+    var showMoreSheet by remember { mutableStateOf(false) }
+    var spotlightIntensity by remember { mutableStateOf(SpotlightIntensity.OFF) }
+    var spotlightCenterFraction by remember { mutableFloatStateOf(0.40f) }
+
+    // Annotation dialogs
+    var pendingSelection by remember { mutableStateOf<ReaderTextSelection?>(null) }
+    var showPdfNoteDialog by remember { mutableStateOf(false) }
+    var pdfNoteText by remember { mutableStateOf("") }
+
+    val lastProgressSavedAt = remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(assetId) {
+        viewModel.load(assetId)
+    }
+
+    // Restore persisted reader preferences
+    LaunchedEffect(assetId, state.book?.assetId, state.progress?.assetId) {
+        val progress = state.progress ?: return@LaunchedEffect
+        if (state.book?.assetId != assetId || progress.assetId != assetId) return@LaunchedEffect
+
+        val storedThemeName = readerPreferences.getString("libre_page_theme", null)
+            ?: readerThemeFromStored(progress.theme)
+        val resolvedTheme = when {
+            storedThemeName == "Original" && globalPalette.isDark -> LibrePageTheme.MIDNIGHT
+            storedThemeName == "Original" -> LibrePageTheme.PARCHMENT
+            else -> LibrePageTheme.fromName(storedThemeName)
+        }
+        val storedTurn = readerPreferences.getString("page_turn", "Flip")?.let { raw ->
+            if (raw == "Curl") "Flip" else raw
+        }?.takeIf { it in listOf("Slide", "Flip", "Fade", "Scroll") } ?: "Flip"
+
+        val storedFontSize = readerPreferences.getFloat(
+            "libre_font_size",
+            readerFontSizeFromScale(progress.fontScale),
+        ).coerceIn(12f, 28f)
+
+        settings = ReaderTypographySettings(
+            fontChoice = LibreFontChoice.fromId(readerPreferences.getString("libre_font_family", null)),
+            fontSize = storedFontSize,
+            boldText = readerPreferences.getBoolean("libre_bold_text", false),
+            lineSpacing = readerPreferences.getFloat("libre_line_spacing", progress.lineSpacing.coerceIn(1.2f, 2.2f)),
+            letterSpacingPx = readerPreferences.getFloat("libre_letter_spacing", 0f),
+            wordSpacingPx = readerPreferences.getFloat("libre_word_spacing", 0f),
+            pageMarginsDp = readerPreferences.getFloat(
+                "libre_page_margins",
+                if (progress.margin in 16..64) progress.margin.toFloat() else 28f,
+            ),
+            columnsMode = readerPreferences.getString("libre_columns_mode", "Auto") ?: "Auto",
+            justifyText = readerPreferences.getBoolean("libre_justify_text", false),
+            pageTurnStyle = storedTurn,
+            pageTheme = resolvedTheme,
+            brightness = readerPreferences.getFloat("libre_brightness", 0.78f).coerceIn(0.05f, 1f),
+        )
+        epubChapterIndex = progress.currentChapter
+        epubProgress = progress.completionPercentage / 100f
+        preferencesLoaded = true
+    }
+
+    // Apply window brightness when user adjusts brightness slider in Theme settings
+    LaunchedEffect(settings.brightness, preferencesLoaded) {
+        if (!preferencesLoaded) return@LaunchedEffect
+        val activity = context as? Activity ?: return@LaunchedEffect
+        val attrs = activity.window.attributes
+        attrs.screenBrightness = settings.brightness.coerceIn(0.05f, 1f)
+        activity.window.attributes = attrs
+    }
+
+    // Restore default system window brightness when leaving ReaderScreen
+    DisposableEffect(context) {
+        onDispose {
+            val activity = context as? Activity
+            if (activity != null) {
+                val attrs = activity.window.attributes
+                attrs.screenBrightness = -1f
+                activity.window.attributes = attrs
+            }
+        }
+    }
+
+    // Debounced persistence of reader settings
+    LaunchedEffect(assetId, settings, preferencesLoaded) {
+        if (!preferencesLoaded || state.book?.assetId != assetId) return@LaunchedEffect
+        delay(300L)
+        readerPreferences.edit()
+            .putString("page_turn", settings.pageTurnStyle)
+            .putString("libre_page_theme", settings.pageTheme.id)
+            .putString("libre_font_family", settings.fontChoice.id)
+            .putFloat("libre_font_size", settings.fontSize)
+            .putBoolean("libre_bold_text", settings.boldText)
+            .putFloat("libre_line_spacing", settings.lineSpacing)
+            .putFloat("libre_letter_spacing", settings.letterSpacingPx)
+            .putFloat("libre_word_spacing", settings.wordSpacingPx)
+            .putFloat("libre_page_margins", settings.pageMarginsDp)
+            .putString("libre_columns_mode", settings.columnsMode)
+            .putBoolean("libre_justify_text", settings.justifyText)
+            .putFloat("libre_brightness", settings.brightness)
+            .apply()
+
+        viewModel.saveReaderPreferences(
+            assetId = assetId,
+            fontSize = settings.fontSize,
+            theme = settings.pageTheme.id,
+            lineSpacing = settings.lineSpacing,
+            marginDp = settings.pageMarginsDp.roundToInt(),
+            scrollMode = settings.pageTurnStyle == "Scroll",
+        )
+    }
+
+    LaunchedEffect(assetId, state.progress?.lastPage, state.book?.isPdf) {
+        if (state.book?.isPdf == true) {
+            pdfPage = state.progress?.lastPage ?: 0
+        }
+    }
+
+    DisposableEffect(assetId, state.book?.assetId) {
+        onDispose {
+            state.book?.let { book ->
+                val now = System.currentTimeMillis()
+                val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
+                lastProgressSavedAt.longValue += seconds * 1000L
+                if (book.isPdf) {
+                    viewModel.savePdfProgress(book.assetId, pdfPage, book.pageCount, seconds)
+                }
+            }
+        }
+    }
+
+    val activePalette = remember(settings.pageTheme) {
+        LibrePalette.fromPageTheme(settings.pageTheme)
+    }
+    val effectiveJumpRequest = if (localJumpRequest.isNotBlank()) localJumpRequest else annotationJumpRequest
+
+    val book = state.book
+    val overallBookProgress = when {
+        book == null -> 0f
+        book.isPdf -> {
+            val total = book.pageCount.coerceAtLeast(1)
+            if (total <= 1) 1f else ((pdfPage + 1).toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+        else -> epubProgress.coerceIn(0f, 1f)
+    }
+
+    val activeBookmarkMatch = remember(bookmarks, book?.isPdf, pdfPage, epubChapterIndex, currentEpubCfi) {
+        if (book?.isPdf == true) {
+            bookmarks.firstOrNull { it.chapterIndex == pdfPage || it.cfi == "pdfpage:$pdfPage" }
+        } else {
+            bookmarks.firstOrNull { bm ->
+                bm.chapterIndex == epubChapterIndex &&
+                    (bm.cfi == currentEpubCfi || currentEpubCfi.isBlank())
+            }
+        }
+    }
+
+    val styledAnnotationMarks = remember(annotationMarks) {
+        annotationMarks.map { mark ->
+            mark.copy(color = resolveLibreHighlightCssHex(mark.color))
+        }
+    }
+
+    CompositionLocalProvider(LocalLibrePalette provides activePalette) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(activePalette.pageBackground),
+        ) {
+            when {
+                state.error != null -> {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = state.error ?: "Unable to open book",
+                            style = LibreTextStyles.Body16.copy(color = activePalette.accent),
+                        )
+                        TextButton(onClick = onClose) {
+                            Text("Back to library", color = activePalette.primaryText)
+                        }
+                    }
+                }
+
+                book == null -> {
+                    CircularProgressIndicator(
+                        color = activePalette.accent,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                }
+
+                book.isPdf -> {
+                    PdfReader(
+                        book = book,
+                        initialPage = state.progress?.lastPage ?: 0,
+                        pageTurn = settings.pageTurnStyle,
+                        palette = activePalette,
+                        annotationJumpRequest = effectiveJumpRequest,
+                        onAnnotationJumpHandled = {
+                            if (localJumpRequest.isNotBlank()) localJumpRequest = ""
+                            else onAnnotationJumpHandled()
+                        },
+                        zoomCommandScale = targetZoomCommand,
+                        zoomCommandToken = zoomCommandToken,
+                        onZoomChanged = { zoomScale = it },
+                        onCenterTap = {
+                            if (spotlightIntensity != SpotlightIntensity.OFF) {
+                                spotlightIntensity = SpotlightIntensity.OFF
+                            } else {
+                                showDock = !showDock
+                            }
+                        },
+                        onPageChanged = { page ->
+                            pdfPage = page
+                            val now = System.currentTimeMillis()
+                            val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
+                            lastProgressSavedAt.longValue += seconds * 1000L
+                            viewModel.savePdfProgress(book.assetId, page, book.pageCount, seconds)
+                        },
+                    )
+                }
+
+                else -> {
+                    EpubReader(
+                        book = book,
+                        initialChapter = state.progress?.currentChapter ?: 0,
+                        initialChapterProgress = state.progress?.chapterProgress ?: 0f,
+                        initialCfi = state.progress?.currentCfi.orEmpty(),
+                        settings = settings,
+                        palette = activePalette,
+                        searchText = searchText,
+                        searchRequest = searchRequest,
+                        annotationJumpRequest = effectiveJumpRequest,
+                        onAnnotationJumpHandled = {
+                            if (localJumpRequest.isNotBlank()) localJumpRequest = ""
+                            else onAnnotationJumpHandled()
+                        },
+                        annotationMarks = styledAnnotationMarks,
+                        chapterNavigationRequest = chapterNavigationRequest,
+                        requestedChapter = requestedChapter,
+                        onChapterNavigationHandled = { requestedChapter = -1 },
+                        onChaptersLoaded = { chapterTitles = it },
+                        zoomCommandScale = targetZoomCommand,
+                        zoomCommandToken = zoomCommandToken,
+                        onZoomChanged = { zoomScale = it },
+                        onCenterTap = {
+                            if (spotlightIntensity != SpotlightIntensity.OFF) {
+                                spotlightIntensity = SpotlightIntensity.OFF
+                            } else {
+                                showDock = !showDock
+                            }
+                        },
+                        onTextSelected = { selection ->
+                            pendingSelection = selection
+                        },
+                        onProgress = { position ->
+                            epubProgress = position.overallProgress
+                            epubChapterIndex = position.chapterIndex
+                            epubPageInChapter = position.pageIndex
+                            epubPagesInChapter = position.pageCount
+                            currentEpubCfi = position.currentCfi
+                            if (position.visibleSnippet.isNotBlank()) {
+                                currentVisibleSnippet = position.visibleSnippet
+                            }
+                            val now = System.currentTimeMillis()
+                            val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
+                            lastProgressSavedAt.longValue += seconds * 1000L
+                            viewModel.saveEpubProgress(
+                                assetId = book.assetId,
+                                chapterIndex = position.chapterIndex,
+                                chapterProgress = position.chapterProgress,
+                                chapterCount = position.chapterCount,
+                                currentCfi = position.currentCfi,
+                                sessionSeconds = seconds,
+                            )
+                        },
+                    )
+                }
+            }
+
+            // Top 2dp quiet book-wide progress bar
+            if (book != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(activePalette.container),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(overallBookProgress.coerceIn(0f, 1f))
+                            .background(activePalette.accent),
+                    )
+                }
+
+                // Bottom distraction-free chapter & page footer
+                val footerLeft = if (book.isPdf) {
+                    book.title
+                } else {
+                    chapterTitles.getOrNull(epubChapterIndex) ?: book.title
+                }
+                val footerRight = if (book.isPdf) {
+                    "Page ${pdfPage + 1} of ${max(1, book.pageCount)}"
+                } else {
+                    "Page ${epubPageInChapter + 1} of ${max(1, epubPagesInChapter)}"
+                }
+
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .fillMaxWidth()
+                        .padding(horizontal = 28.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = footerLeft,
+                        style = LibreTextStyles.Micro10.copy(color = activePalette.secondaryText),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = footerRight,
+                        style = LibreTextStyles.Micro10.copy(color = activePalette.secondaryText),
+                    )
+                }
+            }
+
+            // Floating zoom indicator & 1-tap reset pill whenever zoomed in or out
+            if (abs(zoomScale - 1f) > 0.025f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = if (showDock) 68.dp else 14.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(activePalette.surface)
+                        .clickable {
+                            targetZoomCommand = 1f
+                            zoomCommandToken++
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = "${(zoomScale * 100f).roundToInt()}% · Reset zoom",
+                        style = LibreTextStyles.Caption12Medium.copy(color = activePalette.accent),
+                    )
+                }
+            }
+
+            // Spotlight Focus Overlay
+            if (spotlightIntensity != SpotlightIntensity.OFF) {
+                SpotlightFocusOverlay(
+                    intensity = spotlightIntensity,
+                    focusCenterFraction = spotlightCenterFraction,
+                    palette = activePalette,
+                    onFocusCenterChanged = { spotlightCenterFraction = it },
+                    onSelectIntensity = { spotlightIntensity = it },
+                    onClose = { spotlightIntensity = SpotlightIntensity.OFF },
+                )
+            }
+
+            // Floating Reading Dock + Top Bar + Scrubber
+            AnimatedVisibility(
+                visible = showDock && book != null && spotlightIntensity == SpotlightIntensity.OFF,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                if (book != null) {
+                    val chapterCount = if (book.isPdf) {
+                        book.pageCount.coerceAtLeast(1)
+                    } else {
+                        chapterTitles.size.coerceAtLeast(1)
+                    }
+                    val dockChapterLabel = if (book.isPdf) {
+                        "Page ${pdfPage + 1} of $chapterCount"
+                    } else {
+                        "Chapter ${epubChapterIndex + 1} of $chapterCount"
+                    }
+                    val estTotalPages = when {
+                        book.pageCount > 0 -> book.pageCount
+                        else -> max(chapterTitles.size * 16, 120)
+                    }
+                    val minsLeft = ((1f - overallBookProgress) * estTotalPages * 1.35f).roundToInt()
+                    val remainingLabel = when {
+                        minsLeft <= 1 -> "Almost finished"
+                        minsLeft >= 60 -> "${minsLeft / 60}h ${minsLeft % 60}m left"
+                        else -> "${minsLeft}m left"
+                    }
+
+                    LibreReadingDockOverlay(
+                        bookTitle = book.title,
+                        chapterLabel = dockChapterLabel,
+                        remainingTimeLabel = remainingLabel,
+                        overallProgress = overallBookProgress,
+                        chapterCount = chapterCount,
+                        isBookmarked = activeBookmarkMatch != null,
+                        palette = activePalette,
+                        onBack = onClose,
+                        onActivateSpotlight = {
+                            showDock = false
+                            spotlightIntensity = SpotlightIntensity.MEDIUM
+                        },
+                        onScrubToProgress = { targetFraction ->
+                            if (book.isPdf) {
+                                val targetPage = (targetFraction * (chapterCount - 1)).roundToInt()
+                                    .coerceIn(0, chapterCount - 1)
+                                localJumpRequest = "$targetPage|pdfpage:$targetPage"
+                            } else {
+                                val targetChapter = (targetFraction * (chapterCount - 1)).roundToInt()
+                                    .coerceIn(0, chapterCount - 1)
+                                if (targetChapter != epubChapterIndex) {
+                                    requestedChapter = targetChapter
+                                    chapterNavigationRequest++
+                                }
+                            }
+                        },
+                        onOpenContents = {
+                            insideBookInitialTab = 0
+                            insideBookInitialQuery = ""
+                            showInsideBookSheet = true
+                        },
+                        onOpenSearch = {
+                            insideBookInitialTab = 0
+                            insideBookInitialQuery = searchText
+                            showInsideBookSheet = true
+                        },
+                        onToggleBookmark = {
+                            coroutineScope.launch {
+                                val existing = activeBookmarkMatch
+                                if (existing != null) {
+                                    onDeleteAnnotation(existing.id)
+                                } else if (book.isPdf) {
+                                    onCreatePdfAnnotation(pdfPage, null)
+                                } else {
+                                    val cfi = currentEpubCfi.ifBlank {
+                                        "epubcfi(/6/${(epubChapterIndex + 1) * 2 + 4}!/4/2/1:0)"
+                                    }
+                                    onCreateEpubBookmark(
+                                        epubChapterIndex,
+                                        cfi,
+                                        currentVisibleSnippet,
+                                    )
+                                }
+                            }
+                        },
+                        onOpenSettings = {
+                            showReadingSettingsSheet = true
+                        },
+                        onOpenMore = {
+                            showMoreSheet = true
+                        },
+                    )
+                }
+            }
+        }
+
+        // "Inside this book" Sheet (Chapters / Bookmarks / Highlights)
+        if (showInsideBookSheet && book != null) {
+            InsideThisBookSheet(
+                bookTitle = book.title,
+                isPdf = book.isPdf,
+                pdfPageCount = book.pageCount,
+                currentChapterIndex = if (book.isPdf) pdfPage else epubChapterIndex,
+                chapterTitles = chapterTitles,
+                bookmarks = bookmarks,
+                highlights = highlights,
+                initialTab = insideBookInitialTab,
+                initialSearchQuery = insideBookInitialQuery,
+                palette = activePalette,
+                onDismiss = { showInsideBookSheet = false },
+                onSelectChapter = { targetIndex ->
+                    if (book.isPdf) {
+                        localJumpRequest = "$targetIndex|pdfpage:$targetIndex"
+                    } else {
+                        requestedChapter = targetIndex
+                        chapterNavigationRequest++
+                    }
+                    showDock = false
+                },
+                onJumpToAnnotation = { chapter, cfi ->
+                    val resolvedCfi = if (book.isPdf && !cfi.startsWith("pdfpage:")) {
+                        "pdfpage:$chapter"
+                    } else {
+                        cfi
+                    }
+                    localJumpRequest = "$chapter|$resolvedCfi"
+                    showDock = false
+                },
+                onAddBookmarkNow = {
+                    coroutineScope.launch {
+                        if (book.isPdf) {
+                            onCreatePdfAnnotation(pdfPage, null)
+                        } else {
+                            val cfi = currentEpubCfi.ifBlank {
+                                "epubcfi(/6/${(epubChapterIndex + 1) * 2 + 4}!/4/2/1:0)"
+                            }
+                            onCreateEpubBookmark(epubChapterIndex, cfi, currentVisibleSnippet)
+                        }
+                    }
+                },
+                onDeleteAnnotation = { id ->
+                    coroutineScope.launch { onDeleteAnnotation(id) }
+                },
+                onSearchInChapter = { query ->
+                    searchText = query
+                    searchRequest++
+                    showDock = false
+                },
+            )
+        }
+
+        // 3-tab Reading Settings Sheet (Text / Page / Theme)
+        if (showReadingSettingsSheet) {
+            ReadingSettingsSheet(
+                settings = settings,
+                appearanceMode = appearanceMode,
+                palette = activePalette,
+                onDismiss = { showReadingSettingsSheet = false },
+                onUpdateSettings = { updated -> settings = updated },
+                onSelectAppearanceMode = { mode ->
+                    LibreThemeController.setAppearanceMode(context, mode)
+                    when (mode) {
+                        LibreAppearanceMode.DARK -> {
+                            if (!settings.pageTheme.isDark) {
+                                settings = settings.copy(pageTheme = LibrePageTheme.MIDNIGHT)
+                            }
+                        }
+                        LibreAppearanceMode.LIGHT -> {
+                            if (settings.pageTheme.isDark) {
+                                settings = settings.copy(pageTheme = LibrePageTheme.PARCHMENT)
+                            }
+                        }
+                        else -> Unit
+                    }
+                },
+                onResetDefaults = {
+                    val defaultTheme = if (appearanceMode == LibreAppearanceMode.DARK) {
+                        LibrePageTheme.MIDNIGHT
+                    } else {
+                        LibrePageTheme.PARCHMENT
+                    }
+                    settings = ReaderTypographySettings(pageTheme = defaultTheme)
+                },
+            )
+        }
+
+        // More Reading Tools Sheet (Zoom controls, Saved places, Highlights, PDF note)
+        if (showMoreSheet && book != null) {
+            LibreReaderMoreSheet(
+                isPdf = book.isPdf,
+                zoomScale = zoomScale,
+                palette = activePalette,
+                onDismiss = { showMoreSheet = false },
+                onZoomIn = {
+                    targetZoomCommand = clampReaderZoomScale(zoomScale + 0.25f)
+                    zoomCommandToken++
+                },
+                onZoomOut = {
+                    targetZoomCommand = clampReaderZoomScale(zoomScale - 0.25f)
+                    zoomCommandToken++
+                },
+                onResetZoom = {
+                    targetZoomCommand = 1f
+                    zoomCommandToken++
+                },
+                onOpenBookmarks = {
+                    insideBookInitialTab = 1
+                    insideBookInitialQuery = ""
+                    showInsideBookSheet = true
+                },
+                onOpenHighlights = {
+                    insideBookInitialTab = 2
+                    insideBookInitialQuery = ""
+                    showInsideBookSheet = true
+                },
+                onAddPdfNote = {
+                    pdfNoteText = ""
+                    showPdfNoteDialog = true
+                },
+                onOpenFullAnnotationsScreen = onAnnotationsClick,
+            )
+        }
+
+        // Highlight / Note Selection Dialog
+        val selection = pendingSelection
+        if (selection != null) {
+            LibreAnnotateSelectionDialog(
+                selection = selection,
+                palette = activePalette,
+                onDismiss = { pendingSelection = null },
+                onSave = { draft ->
+                    coroutineScope.launch {
+                        runCatching { onCreateAnnotation(selection, draft) }
+                        pendingSelection = null
+                    }
+                },
+            )
+        }
+
+        // PDF Page Note Dialog
+        if (showPdfNoteDialog) {
+            AlertDialog(
+                onDismissRequest = { showPdfNoteDialog = false },
+                containerColor = activePalette.surface,
+                title = {
+                    Text(
+                        text = "Note on page ${pdfPage + 1}",
+                        style = LibreTextStyles.Title22.copy(color = activePalette.primaryText),
+                    )
+                },
+                text = {
+                    OutlinedTextField(
+                        value = pdfNoteText,
+                        onValueChange = { pdfNoteText = it },
+                        label = { Text("Write a note") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = pdfNoteText.isNotBlank(),
+                        onClick = {
+                            coroutineScope.launch {
+                                runCatching { onCreatePdfAnnotation(pdfPage, pdfNoteText.trim()) }
+                                showPdfNoteDialog = false
+                            }
+                        },
+                    ) {
+                        Text("Save", color = activePalette.accent)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPdfNoteDialog = false }) {
+                        Text("Cancel", color = activePalette.secondaryText)
+                    }
+                },
+            )
+        }
+    }
+}
+
+// ============================================================================
+// EPUB Reader Composable & WebView Pagination Engine
+// ============================================================================
+
+@Composable
+private fun EpubReader(
+    book: BookEntity,
+    initialChapter: Int,
+    initialChapterProgress: Float,
+    initialCfi: String,
+    settings: ReaderTypographySettings,
+    palette: LibrePalette,
+    searchText: String,
+    searchRequest: Int,
+    annotationJumpRequest: String,
+    onAnnotationJumpHandled: () -> Unit,
+    annotationMarks: List<ReaderAnnotationMark>,
+    chapterNavigationRequest: Int,
+    requestedChapter: Int,
+    onChapterNavigationHandled: () -> Unit,
+    onChaptersLoaded: (List<String>) -> Unit,
+    zoomCommandScale: Float,
+    zoomCommandToken: Int,
+    onZoomChanged: (Float) -> Unit,
+    onCenterTap: () -> Unit,
+    onTextSelected: (ReaderTextSelection) -> Unit,
+    onProgress: (EpubPosition) -> Unit,
+) {
+    var error by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val chapters = remember(book.path, book.assetId) {
+        runCatching {
+            ReaderFileResolver.resolveEpubChapters(context, book.path, book.assetId)
+        }.onFailure { error = it.message ?: "Unable to parse EPUB" }.getOrNull().orEmpty()
+    }
+
+    LaunchedEffect(book.assetId, chapters) {
+        onChaptersLoaded(chapters.map { it.title })
+    }
+
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            val view = EpubReaderView(
+                context = ctx,
+                chapters = chapters,
+                onProgress = onProgress,
+                initialChapter = initialChapter,
+                initialChapterProgress = initialChapterProgress,
+                initialCfi = initialCfi,
+                onTextSelected = onTextSelected,
+                currentSettings = settings,
+            )
+            EpubPageCurlHost(
+                context = ctx,
+                reader = view,
+                mode = settings.pageTurnStyle,
+                onCenterTap = onCenterTap,
+                onZoomChanged = onZoomChanged,
+            )
+        },
+        update = { host ->
+            host.onCenterTapCallback = onCenterTap
+            host.onZoomChangedCallback = onZoomChanged
+            host.setThemeColors(
+                backgroundArgb = palette.pageBackground.toArgb(),
+                paperSurfaceArgb = palette.surface.toArgb(),
+            )
+            host.applyZoomCommand(zoomCommandScale, zoomCommandToken)
+
+            val loadError = error
+            if (loadError != null) {
+                host.epubReader.loadData(loadError, "text/plain", "UTF-8")
+            } else {
+                host.updateSettings(settings)
+                host.updateSearch(searchText, searchRequest)
+                host.updateAnnotationJump(annotationJumpRequest, onAnnotationJumpHandled)
+                host.updateAnnotations(annotationMarks)
+                host.updateChapterNavigation(
+                    requestedChapter,
+                    chapterNavigationRequest,
+                    onChapterNavigationHandled,
+                )
+            }
+        },
+    )
+}
+
+/**
+ * Shared gesture, pinch-to-zoom (zoom in & zoom out `0.75f..4.0f` + pan + double-tap),
+ * and OpenGL ES 2.0 page-curl host for both EPUB and PDF readers.
+ */
+open class ReaderPageCurlHost(
+    context: Context,
+    val reader: View,
+    initialMode: String,
+    private val canTurn: (Int) -> Boolean = { true },
+    var onCenterTapCallback: () -> Unit = {},
+    var onZoomChangedCallback: (Float) -> Unit = {},
+    private val onTurnImmediate: (Int) -> Unit,
+) : FrameLayout(context) {
+
+    private val curlView = OpenGLPageCurlTextureView(context)
+    private var turnMode: String = normalizeMode(initialMode)
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
+    // Zoom & pan state
+    private var zoomScale = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private var lastAppliedZoomToken = 0
+    private var zoomAnimator: ValueAnimator? = null
+
+    // Single-finger gesture tracking
+    private var downX = 0f
+    private var downY = 0f
+    private var lastMoveX = 0f
+    private var lastMoveY = 0f
+    private var downTimeMs = 0L
+    private var multiTouchSeen = false
+    private var isPanningZoom = false
+    private var isInteractiveCurlDragging = false
+    private var activeCurlDelta = 0
+    private var lastInteractiveProgress = 0f
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                zoomAnimator?.cancel()
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val prevScale = zoomScale
+                val nextScale = clampReaderZoomScale(prevScale * detector.scaleFactor)
+                if (abs(nextScale - prevScale) > 0.0005f) {
+                    val cx = width / 2f
+                    val cy = height / 2f
+                    val focusDx = detector.focusX - cx - panX
+                    val focusDy = detector.focusY - cy - panY
+                    val ratio = nextScale / prevScale
+                    zoomScale = nextScale
+                    panX -= focusDx * (ratio - 1f)
+                    panY -= focusDy * (ratio - 1f)
+                    clampPanBounds()
+                    applyZoomTransform()
+                    onZoomChangedCallback(zoomScale)
+                }
+                return true
+            }
+        },
+    )
+
+    private val tapDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (curlView.isCurling) return true
+                val w = width.coerceAtLeast(1).toFloat()
+                val zoomed = zoomScale > 1.04f
+                if (!zoomed && turnMode != "Scroll") {
+                    when {
+                        e.x < w * 0.24f -> {
+                            triggerAnimatedTurn(-1)
+                            return true
+                        }
+                        e.x > w * 0.76f -> {
+                            triggerAnimatedTurn(1)
+                            return true
+                        }
+                    }
+                }
+                onCenterTapCallback()
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (curlView.isCurling) return true
+                val targetScale = if (abs(zoomScale - 1f) > 0.04f) 1f else 2.0f
+                val cx = width / 2f
+                val cy = height / 2f
+                val targetPanX = if (targetScale == 1f) 0f else (cx - e.x) * 0.65f
+                val targetPanY = if (targetScale == 1f) 0f else (cy - e.y) * 0.65f
+                animateZoomTo(targetScale, targetPanX, targetPanY)
+                return true
+            }
+        },
+    )
+
+    init {
+        clipChildren = true
+        addView(
+            reader,
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        addView(
+            curlView,
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+    }
+
+    fun setThemeColors(backgroundArgb: Int, paperSurfaceArgb: Int) {
+        setBackgroundColor(backgroundArgb)
+        curlView.setPaperSurfaceColor(paperSurfaceArgb)
+    }
+
+    fun updateMode(mode: String) {
+        turnMode = normalizeMode(mode)
+    }
+
+    fun applyZoomCommand(targetScale: Float, token: Int) {
+        if (token == 0 || token == lastAppliedZoomToken) return
+        lastAppliedZoomToken = token
+        val clamped = clampReaderZoomScale(targetScale)
+        val targetPanX = if (abs(clamped - 1f) < 0.02f) 0f else panX
+        val targetPanY = if (abs(clamped - 1f) < 0.02f) 0f else panY
+        animateZoomTo(clamped, targetPanX, targetPanY)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (curlView.isCurling && !isInteractiveCurlDragging) {
+            return true
+        }
+
+        scaleDetector.onTouchEvent(event)
+        tapDetector.onTouchEvent(event)
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                lastMoveX = event.x
+                lastMoveY = event.y
+                downTimeMs = SystemClock.uptimeMillis()
+                multiTouchSeen = false
+                isPanningZoom = false
+                isInteractiveCurlDragging = false
+                activeCurlDelta = 0
+                lastInteractiveProgress = 0f
+                super.dispatchTouchEvent(event)
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!multiTouchSeen) {
+                    multiTouchSeen = true
+                    cancelChildTouch(event)
+                }
+                if (isInteractiveCurlDragging) {
+                    isInteractiveCurlDragging = false
+                    val restoreDelta = activeCurlDelta
+                    activeCurlDelta = 0
+                    curlView.settleInteractiveCurl(completeTurn = false) {
+                        if (restoreDelta != 0) onTurnImmediate(-restoreDelta)
+                    }
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (multiTouchSeen || event.pointerCount > 1 || scaleDetector.isInProgress) {
+                    return true
+                }
+
+                val totalDx = event.x - downX
+                val totalDy = event.y - downY
+                val stepDx = event.x - lastMoveX
+                val stepDy = event.y - lastMoveY
+                lastMoveX = event.x
+                lastMoveY = event.y
+
+                // 1) Panning while zoomed in
+                if (zoomScale > 1.03f) {
+                    if (!isPanningZoom && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
+                        isPanningZoom = true
+                        cancelChildTouch(event)
+                    }
+                    if (isPanningZoom) {
+                        panX += stepDx
+                        panY += stepDy
+                        clampPanBounds()
+                        applyZoomTransform()
+                        return true
+                    }
+                }
+
+                // 2) Interactive OpenGL 3D page curl when in Flip mode at 1x scale
+                if (zoomScale <= 1.03f && turnMode == "Flip") {
+                    if (!isInteractiveCurlDragging &&
+                        abs(totalDx) > touchSlop * 1.15f &&
+                        abs(totalDx) > abs(totalDy) * 1.2f
+                    ) {
+                        val delta = if (totalDx < 0f) 1 else -1
+                        if (canTurn(delta)) {
+                            cancelChildTouch(event)
+                            isInteractiveCurlDragging = true
+                            activeCurlDelta = delta
+                            val w = width.coerceAtLeast(1).toFloat()
+                            val p = (abs(totalDx) / (w * 0.85f)).coerceIn(0.01f, 0.96f)
+                            lastInteractiveProgress = p
+                            val snapshot = captureReader()
+                            curlView.beginInteractiveCurl(
+                                snapshot = snapshot,
+                                forward = delta > 0,
+                                initialProgress = p,
+                                onReadyToAdvanceUnderneath = {
+                                    onTurnImmediate(delta)
+                                },
+                            )
+                            return true
+                        }
+                    } else if (isInteractiveCurlDragging) {
+                        val w = width.coerceAtLeast(1).toFloat()
+                        val signedDrag = if (activeCurlDelta > 0) (downX - event.x) else (event.x - downX)
+                        val p = (signedDrag / (w * 0.85f)).coerceIn(0.005f, 0.98f)
+                        lastInteractiveProgress = p
+                        curlView.updateCurlProgress(p)
+                        return true
+                    }
+                }
+
+                super.dispatchTouchEvent(event)
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val canceled = event.actionMasked == MotionEvent.ACTION_CANCEL
+                if (isInteractiveCurlDragging) {
+                    isInteractiveCurlDragging = false
+                    val delta = activeCurlDelta
+                    activeCurlDelta = 0
+                    val elapsed = (SystemClock.uptimeMillis() - downTimeMs).coerceAtLeast(1L)
+                    val flickSpeedPxPerSec = abs(event.x - downX) * 1000f / elapsed.toFloat()
+                    val shouldComplete = !canceled &&
+                        (lastInteractiveProgress >= 0.18f || (lastInteractiveProgress >= 0.05f && flickSpeedPxPerSec > 620f))
+                    curlView.settleInteractiveCurl(completeTurn = shouldComplete) { completed ->
+                        if (!completed && delta != 0) {
+                            onTurnImmediate(-delta)
+                        }
+                    }
+                    return true
+                }
+
+                if (multiTouchSeen || isPanningZoom) {
+                    // Gently snap minor zoom-out near 1.0f cleanly to 1.0f if within 2%
+                    if (abs(zoomScale - 1f) < 0.02f && (panX != 0f || panY != 0f)) {
+                        animateZoomTo(1f, 0f, 0f)
+                    }
+                    return true
+                }
+
+                // Non-Flip horizontal swipe turns (Slide / Fade)
+                if (!canceled && zoomScale <= 1.03f && turnMode != "Scroll" && turnMode != "Flip") {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val duration = SystemClock.uptimeMillis() - downTimeMs
+                    if (abs(dx) >= touchSlop * 2.2f && abs(dx) > abs(dy) * 1.2f && duration < 700L) {
+                        cancelChildTouch(event)
+                        triggerAnimatedTurn(if (dx < 0f) 1 else -1)
+                        return true
+                    }
+                }
+
+                super.dispatchTouchEvent(event)
+                return true
+            }
+        }
+
+        return super.dispatchTouchEvent(event)
+    }
+
+    private fun triggerAnimatedTurn(delta: Int) {
+        if (curlView.isCurling || !canTurn(delta)) return
+        when (turnMode) {
+            "Flip" -> {
+                val snapshot = captureReader()
+                curlView.performAnimatedCurl(
+                    snapshot = snapshot,
+                    forward = delta > 0,
+                    onReadyToAdvanceUnderneath = {
+                        onTurnImmediate(delta)
+                    },
+                )
+            }
+            "Slide" -> {
+                val offset = if (delta > 0) -width * 0.22f else width * 0.22f
+                reader.animate()
+                    .translationX(panX + offset)
+                    .alpha(0.35f)
+                    .setDuration(110L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        onTurnImmediate(delta)
+                        reader.translationX = panX - offset
+                        reader.animate()
+                            .translationX(panX)
+                            .alpha(1f)
+                            .setDuration(140L)
+                            .setInterpolator(DecelerateInterpolator())
+                            .start()
+                    }
+                    .start()
+            }
+            "Fade" -> {
+                reader.animate()
+                    .alpha(0.18f)
+                    .setDuration(110L)
+                    .withEndAction {
+                        onTurnImmediate(delta)
+                        reader.animate()
+                            .alpha(1f)
+                            .setDuration(150L)
+                            .start()
+                    }
+                    .start()
+            }
+            else -> onTurnImmediate(delta)
+        }
+    }
+
+    private fun cancelChildTouch(source: MotionEvent) {
+        val cancel = MotionEvent.obtain(source)
+        cancel.action = MotionEvent.ACTION_CANCEL
+        super.dispatchTouchEvent(cancel)
+        cancel.recycle()
+    }
+
+    private fun clampPanBounds() {
+        if (zoomScale <= 1f) {
+            panX = 0f
+            panY = 0f
+            return
+        }
+        val maxX = (width * (zoomScale - 1f)) / 2f
+        val maxY = (height * (zoomScale - 1f)) / 2f
+        panX = panX.coerceIn(-maxX, maxX)
+        panY = panY.coerceIn(-maxY, maxY)
+    }
+
+    private fun applyZoomTransform() {
+        reader.pivotX = width / 2f
+        reader.pivotY = height / 2f
+        reader.scaleX = zoomScale
+        reader.scaleY = zoomScale
+        reader.translationX = panX
+        reader.translationY = panY
+    }
+
+    private fun animateZoomTo(targetScale: Float, targetPanX: Float, targetPanY: Float) {
+        zoomAnimator?.cancel()
+        val startScale = zoomScale
+        val startX = panX
+        val startY = panY
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                zoomScale = startScale + (targetScale - startScale) * f
+                panX = startX + (targetPanX - startX) * f
+                panY = startY + (targetPanY - startY) * f
+                clampPanBounds()
+                applyZoomTransform()
+                onZoomChangedCallback(zoomScale)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    zoomAnimator = null
+                }
+            })
+            start()
+        }
+    }
+
+    fun captureReader(): Bitmap {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        background?.draw(canvas)
+        reader.draw(canvas)
+        return bitmap
+    }
+
+    private fun normalizeMode(raw: String): String = when (raw) {
+        "Curl", "Flip" -> "Flip"
+        "Slide" -> "Slide"
+        "Fade" -> "Fade"
+        "Scroll" -> "Scroll"
+        else -> "Flip"
+    }
+}
+
+private class EpubPageCurlHost(
+    context: Context,
+    reader: EpubReaderView,
+    mode: String,
+    onCenterTap: () -> Unit,
+    onZoomChanged: (Float) -> Unit,
+) : ReaderPageCurlHost(
+    context = context,
+    reader = reader,
+    initialMode = mode,
+    canTurn = { delta -> reader.canTurn(delta) },
+    onCenterTapCallback = onCenterTap,
+    onZoomChangedCallback = onZoomChanged,
+    onTurnImmediate = { delta -> reader.turnImmediate(delta) },
+) {
+    val epubReader: EpubReaderView = reader
+
+    private var lastSearchRequest = 0
+    private var lastAnnotationJumpRequest = ""
+    private var lastChapterNavigationRequest = 0
+    private var lastAnnotationPayload = ""
+
+    fun updateSettings(settings: ReaderTypographySettings) {
+        epubReader.updateSettings(settings)
+        updateMode(settings.pageTurnStyle)
+    }
+
+    fun updateSearch(query: String, request: Int) {
+        if (request == 0 || request == lastSearchRequest) return
+        lastSearchRequest = request
+        epubReader.search(query)
+    }
+
+    fun updateAnnotationJump(request: String, onHandled: () -> Unit) {
+        if (request.isBlank() || request == lastAnnotationJumpRequest) return
+        val parts = request.split('|', limit = 2)
+        val chapter = parts.firstOrNull()?.toIntOrNull() ?: return
+        val cfi = parts.getOrNull(1).orEmpty()
+        lastAnnotationJumpRequest = request
+        if (cfi.startsWith("epubcfi(")) {
+            epubReader.jumpToCfi(chapter, cfi, onHandled)
+        } else {
+            epubReader.navigateToChapter(chapter, onHandled)
+        }
+    }
+
+    fun updateChapterNavigation(chapter: Int, request: Int, onHandled: () -> Unit) {
+        if (request == 0 || request == lastChapterNavigationRequest || chapter < 0) return
+        lastChapterNavigationRequest = request
+        epubReader.navigateToChapter(chapter, onHandled)
+    }
+
+    fun updateAnnotations(annotations: List<ReaderAnnotationMark>) {
+        val payload = JSONArray().apply {
+            annotations.forEach { mark ->
+                put(
+                    JSONObject()
+                        .put("id", mark.id)
+                        .put("cfi", mark.cfiRange)
+                        .put("color", mark.color)
+                        .put("underline", mark.underline),
+                )
+            }
+        }.toString()
+        if (payload == lastAnnotationPayload) return
+        lastAnnotationPayload = payload
+        epubReader.setAnnotations(payload)
+    }
+}
+
+/**
+ * Paginated & Scrollable EPUB WebView using exact CSS multi-column `translate3d` page strides
+ * in CSS pixels so every chapter paginates through 100% of its pages with symmetric screen margins.
+ */
+private class EpubReaderView(
+    context: Context,
+    private val chapters: List<ReaderFileResolver.EpubChapter>,
+    private val onProgress: (EpubPosition) -> Unit,
+    private val initialChapter: Int,
+    private val initialChapterProgress: Float,
+    private val initialCfi: String,
+    private val onTextSelected: (ReaderTextSelection) -> Unit,
+    private var currentSettings: ReaderTypographySettings,
+) : WebView(context) {
+
+    private var chapterIndex = 0
+    private var pageIndex = 0
+    private var pageCount = 1
+    private var requestedEndOfChapter = false
+    private var lastSearchQuery = ""
+    private var pendingInitialPage = true
+    private var loaded = false
+    private var started = false
+    private var lastSelectionKey = ""
+    private var pendingJumpCfi: String? = null
+    private var pendingJumpChapter: Int? = null
+    private var pendingJumpCallback: (() -> Unit)? = null
+    private var pendingChapterNavigation: Int? = null
+    private var pendingChapterCallback: (() -> Unit)? = null
+    private var progressRequestId = 0
+    private var annotationPayload = "[]"
+    private var lastAppliedSettings: ReaderTypographySettings? = null
+
+    init {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.allowFileAccess = true
+        settings.allowFileAccessFromFileURLs = true
+        settings.allowUniversalAccessFromFileURLs = false
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.textZoom = 100
+        setBackgroundColor(Color.TRANSPARENT)
+        isHorizontalScrollBarEnabled = false
+        isVerticalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+
+        webViewClient = object : WebViewClient() {
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                if (request?.isForMainFrame == true) {
+                    Log.e("EpubReader", "Chapter load failed: ${error?.description}")
+                    showLoadError(error?.description?.toString() ?: "Unable to load this chapter.")
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                Log.e("EpubReader", "WebView render process stopped")
+                showLoadError("The EPUB renderer stopped unexpectedly.")
+                return true
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                loaded = true
+                lastAppliedSettings = currentSettings
+                applyLayoutAndMeasurePages { measuredPages ->
+                    pageCount = measuredPages
+                    if (pendingJumpCfi != null) {
+                        pendingInitialPage = false
+                        requestedEndOfChapter = false
+                        restorePendingJump()
+                    } else if (pendingChapterNavigation != null) {
+                        pendingInitialPage = false
+                        requestedEndOfChapter = false
+                        pageIndex = 0
+                        pendingChapterNavigation = null
+                        goToCssPage(pageIndex)
+                        pendingChapterCallback?.invoke()
+                        pendingChapterCallback = null
+                    } else if (pendingInitialPage) {
+                        pendingInitialPage = false
+                        requestedEndOfChapter = false
+                        restorePageFromCfi(initialCfi) { restoredPage ->
+                            pageIndex = (restoredPage ?: restoredEpubPageIndex(initialChapterProgress, pageCount))
+                                .coerceIn(0, pageCount - 1)
+                            goToCssPage(pageIndex)
+                        }
+                    } else if (requestedEndOfChapter) {
+                        requestedEndOfChapter = false
+                        pageIndex = (pageCount - 1).coerceAtLeast(0)
+                        goToCssPage(pageIndex)
+                    } else {
+                        pageIndex = pageIndex.coerceIn(0, pageCount - 1)
+                        goToCssPage(pageIndex)
+                    }
+                    if (lastSearchQuery.isNotBlank()) findAllAsync(lastSearchQuery)
+                    evaluateJavascript(renderAnnotationsScript(annotationPayload), null)
+                }
+            }
+        }
+
+        webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                return true
+            }
+        }
+    }
+
+    fun canTurn(delta: Int): Boolean {
+        if (!loaded || chapters.isEmpty()) return false
+        if (currentSettings.pageTurnStyle == "Scroll") {
+            return if (delta > 0) chapterIndex < chapters.lastIndex else chapterIndex > 0
+        }
+        return when {
+            delta > 0 -> pageIndex + 1 < pageCount || chapterIndex < chapters.lastIndex
+            delta < 0 -> pageIndex - 1 >= 0 || chapterIndex > 0
+            else -> false
+        }
+    }
+
+    fun turnImmediate(delta: Int) {
+        if (!loaded || chapters.isEmpty()) return
+        if (currentSettings.pageTurnStyle == "Scroll") {
+            if (delta > 0 && chapterIndex < chapters.lastIndex) {
+                loadChapter(chapterIndex + 1, endOfChapter = false)
+            } else if (delta < 0 && chapterIndex > 0) {
+                loadChapter(chapterIndex - 1, endOfChapter = false)
+            }
+            return
+        }
+        val next = pageIndex + delta
+        when {
+            next in 0 until pageCount -> {
+                pageIndex = next
+                goToCssPage(pageIndex)
+            }
+            delta > 0 && chapterIndex < chapters.lastIndex -> {
+                loadChapter(chapterIndex + 1, endOfChapter = false)
+            }
+            delta < 0 && chapterIndex > 0 -> {
+                loadChapter(chapterIndex - 1, endOfChapter = true)
+            }
+        }
+    }
+
+    fun updateSettings(newSettings: ReaderTypographySettings) {
+        if (newSettings == lastAppliedSettings) {
+            currentSettings = newSettings
+            return
+        }
+        val previousRatio = if (pageCount <= 1) 0f else pageIndex.toFloat() / (pageCount - 1).toFloat()
+        currentSettings = newSettings
+        lastAppliedSettings = newSettings
+        if (!loaded) return
+
+        applyLayoutAndMeasurePages { measuredPages ->
+            pageCount = measuredPages
+            pageIndex = restoredEpubPageIndex(previousRatio, pageCount).coerceIn(0, pageCount - 1)
+            goToCssPage(pageIndex)
+        }
+    }
+
+    fun search(query: String) {
+        if (query.isBlank()) {
+            clearMatches()
+            lastSearchQuery = ""
+            return
+        }
+        clearMatches()
+        findAllAsync(query)
+        lastSearchQuery = query
+    }
+
+    fun setAnnotations(payload: String) {
+        annotationPayload = payload
+        if (loaded) evaluateJavascript(renderAnnotationsScript(annotationPayload), null)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!started && chapters.isNotEmpty()) {
+            started = true
+            chapterIndex = (pendingJumpChapter ?: pendingChapterNavigation ?: initialChapter)
+                .coerceIn(chapters.indices)
+            loadChapter(chapterIndex, endOfChapter = false)
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        if (loaded && w > 0 && h > 0 && (w != ow || h != oh)) {
+            val ratio = if (pageCount <= 1) 0f else pageIndex.toFloat() / (pageCount - 1).toFloat()
+            post {
+                applyLayoutAndMeasurePages { measuredPages ->
+                    pageCount = measuredPages
+                    pageIndex = restoredEpubPageIndex(ratio, pageCount).coerceIn(0, pageCount - 1)
+                    goToCssPage(pageIndex)
+                }
+            }
+        }
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        if (loaded && currentSettings.pageTurnStyle == "Scroll" && abs(t - oldt) > 12) {
+            reportProgress()
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_UP) {
+            postDelayed({ captureSelection() }, 140L)
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun applyLayoutAndMeasurePages(onMeasured: (Int) -> Unit) {
+        val s = currentSettings
+        val theme = s.pageTheme
+        val isScroll = s.pageTurnStyle == "Scroll"
+        val textAlign = if (s.justifyText) "justify" else "left"
+        val fontWeight = if (s.boldText) "600" else "400"
+        val marginPx = s.pageMarginsDp.roundToInt().coerceIn(16, 64)
+        val colMode = s.columnsMode
+
+        val script = """
+            (function() {
+              var bg = '${theme.pageBackgroundHex}';
+              var fg = '${theme.primaryTextHex}';
+              var sec = '${theme.secondaryTextHex}';
+              var acc = '${theme.accentHex}';
+              var vw = Math.max(240, window.innerWidth || document.documentElement.clientWidth || 360);
+              var vh = Math.max(320, window.innerHeight || document.documentElement.clientHeight || 640);
+              var isScroll = $isScroll;
+              var rawMargin = $marginPx;
+              var twoCols = ('$colMode' === 'Two') || ('$colMode' === 'Auto' && vw >= 620);
+              var m = twoCols
+                ? Math.min(rawMargin, Math.max(16, Math.floor(vw * 0.07)))
+                : Math.min(rawMargin, Math.max(16, Math.floor(vw * 0.18)));
+              var topPad = 40;
+              var botPad = 38;
+              var colCount = twoCols ? 2 : 1;
+              var colGap = 2 * m;
+              var colWidth = twoCols ? Math.floor((vw - 4 * m) / 2) : (vw - 2 * m);
+
+              var styleId = '__libre_reader_layout';
+              var styleEl = document.getElementById(styleId);
+              if (!styleEl) {
+                styleEl = document.createElement('style');
+                styleEl.id = styleId;
+                (document.head || document.documentElement).appendChild(styleEl);
+              }
+
+              var baseRules = [
+                'html {',
+                '  margin: 0 !important;',
+                '  padding: 0 !important;',
+                '  width: 100% !important;',
+                '  background: ' + bg + ' !important;',
+                '  color: ' + fg + ' !important;',
+                isScroll ? '  height: auto !important; overflow-x: hidden !important; overflow-y: auto !important;'
+                         : '  height: 100vh !important; overflow: hidden !important;',
+                '}',
+                'body {',
+                '  margin: 0 !important;',
+                '  box-sizing: border-box !important;',
+                '  background: ' + bg + ' !important;',
+                '  color: ' + fg + ' !important;',
+                '  font-family: ${s.fontChoice.cssStack} !important;',
+                '  font-size: ${s.fontSize.roundToInt()}px !important;',
+                '  font-weight: ' + '$fontWeight' + ' !important;',
+                '  line-height: ${s.lineSpacing} !important;',
+                '  letter-spacing: ${s.letterSpacingPx}px !important;',
+                '  word-spacing: ${s.wordSpacingPx}px !important;',
+                '  text-align: $textAlign !important;',
+                '  overflow-wrap: break-word !important;',
+                '  word-break: normal !important;',
+                isScroll
+                  ? ('  width: 100% !important; min-height: 100vh !important; height: auto !important;' +
+                     '  padding: ' + topPad + 'px ' + m + 'px ' + (botPad + 24) + 'px ' + m + 'px !important;' +
+                     '  column-count: auto !important; column-width: auto !important; transform: none !important;')
+                  : ('  width: ' + vw + 'px !important; height: ' + vh + 'px !important;' +
+                     '  padding: ' + topPad + 'px ' + m + 'px ' + botPad + 'px ' + m + 'px !important;' +
+                     '  column-fill: auto !important;' +
+                     '  column-count: ' + colCount + ' !important;' +
+                     '  column-width: ' + colWidth + 'px !important;' +
+                     '  column-gap: ' + colGap + 'px !important;' +
+                     '  overflow: visible !important;' +
+                     '  will-change: transform;'),
+                '}',
+                'body * { max-width: 100% !important; box-sizing: border-box; color: inherit; }',
+                'a { color: ' + acc + ' !important; text-decoration: none; }',
+                'p, li, blockquote, dd { line-height: inherit !important; font-size: inherit !important; }',
+                'h1, h2, h3, h4, h5, h6 { color: ' + fg + ' !important; break-after: avoid; line-height: 1.3 !important; }',
+                'img, svg, video, canvas, figure {',
+                '  max-width: 100% !important;',
+                '  max-height: ' + Math.max(180, vh - topPad - botPad - 24) + 'px !important;',
+                '  height: auto !important;',
+                '  object-fit: contain !important;',
+                '  break-inside: avoid !important;',
+                '}',
+                'pre, table { overflow-x: auto !important; white-space: pre-wrap !important; }'
+              ].join('\n');
+
+              styleEl.textContent = baseRules;
+              window.__librePageWidth = vw;
+              window.__libreIsScroll = isScroll;
+
+              if (isScroll) {
+                document.body.style.transform = 'none';
+                return 1;
+              }
+
+              window.scrollTo(0, 0);
+              document.body.style.transform = 'translate3d(0px, 0px, 0px)';
+
+              var range = document.createRange();
+              range.selectNodeContents(document.body);
+              var contentRect = range.getBoundingClientRect();
+              var bodyRect = document.body.getBoundingClientRect();
+              var spanRight = Math.max(
+                document.body.scrollWidth || 0,
+                document.documentElement.scrollWidth || 0,
+                contentRect.right - bodyRect.left
+              );
+              var pages = Math.max(1, Math.ceil((spanRight - 2) / vw));
+              window.__librePageCount = pages;
+              return pages;
+            })();
+        """.trimIndent()
+
+        scrollTo(0, 0)
+        evaluateJavascript(script) { rawResult ->
+            val count = rawResult?.trim('"')?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            onMeasured(count)
+        }
+    }
+
+    private fun goToCssPage(page: Int) {
+        val clampedPage = page.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        pageIndex = clampedPage
+        if (currentSettings.pageTurnStyle == "Scroll") {
+            reportProgress()
+            return
+        }
+        scrollTo(0, 0)
+        evaluateJavascript(
+            """
+            (function() {
+              var vw = Math.max(1, window.__librePageWidth || window.innerWidth || 360);
+              var offset = -(${clampedPage} * vw);
+              window.__libreCurrentPage = ${clampedPage};
+              if (document.body) {
+                document.body.style.transform = 'translate3d(' + offset + 'px, 0px, 0px)';
+              }
+              return true;
+            })();
+            """.trimIndent(),
+        ) {
+            reportProgress()
+        }
+    }
+
+    private fun loadChapter(index: Int, endOfChapter: Boolean) {
+        chapterIndex = index.coerceIn(chapters.indices)
+        pageIndex = 0
+        requestedEndOfChapter = endOfChapter
+        loaded = false
+        val chapterFile = chapters[chapterIndex].file
+        Thread {
+            val rawHtml = runCatching {
+                chapterFile.inputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrElse {
+                "<html><body><h3>Unable to render this chapter</h3><p>${it.message.orEmpty()}</p></body></html>"
+            }
+            val preparedDocument = prepareEpubChapterHtml(rawHtml)
+            post {
+                val baseUrl = chapterFile.parentFile?.toURI()?.toString().orEmpty() + "/"
+                loadDataWithBaseURL(baseUrl, preparedDocument, "text/html", "UTF-8", null)
+            }
+        }.start()
+    }
+
+    private fun showLoadError(message: String) {
+        loaded = false
+        val bg = currentSettings.pageTheme.pageBackgroundHex
+        val fg = currentSettings.pageTheme.primaryTextHex
+        loadData(
+            "<html><body style=\"background:$bg;color:$fg;padding:28px;font-family:sans-serif\">" +
+                "<h3>Unable to render this chapter</h3><p>${message.escapeHtml()}</p></body></html>",
+            "text/html",
+            "UTF-8",
+        )
+    }
+
+    private fun String.escapeHtml(): String = replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+
+    private fun reportProgress() {
+        if (chapters.isEmpty()) return
+        val requestId = ++progressRequestId
+        val reportedChapterIndex = chapterIndex
+        val reportedPage = pageIndex
+        val reportedCount = pageCount.coerceAtLeast(1)
+        val chapterProgress = if (currentSettings.pageTurnStyle == "Scroll") {
+            val maxScroll = (contentHeight * scale - height).coerceAtLeast(1f)
+            (scrollY.toFloat() / maxScroll).coerceIn(0f, 1f)
+        } else if (reportedPage >= reportedCount - 1) {
+            1f
+        } else {
+            (reportedPage.toFloat() / (reportedCount - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
+        }
+
+        evaluateJavascript(cfiAndSnippetAtVisibleTextScript()) { encodedJson ->
+            if (requestId != progressRequestId) return@evaluateJavascript
+            var cfi = ""
+            var snippet = ""
+            runCatching {
+                val decoded = JSONTokener(encodedJson).nextValue() as? String
+                if (!decoded.isNullOrBlank()) {
+                    val obj = JSONObject(decoded)
+                    cfi = obj.optString("cfi").takeIf { it.startsWith("epubcfi(") }.orEmpty()
+                    snippet = obj.optString("snippet").trim()
+                }
+            }
+            onProgress(
+                EpubPosition(
+                    chapterIndex = reportedChapterIndex,
+                    chapterProgress = chapterProgress,
+                    chapterCount = chapters.size,
+                    currentCfi = cfi,
+                    pageIndex = reportedPage,
+                    pageCount = reportedCount,
+                    visibleSnippet = snippet,
+                ),
+            )
+        }
+    }
+
+    private fun restorePageFromCfi(cfi: String, onPage: (Int?) -> Unit) {
+        if (cfi.isBlank()) {
+            onPage(null)
+            return
+        }
+        evaluateJavascript(restorePageFromCfiScript(cfi)) { result ->
+            onPage(result?.trim('"')?.toIntOrNull())
+        }
+    }
+
+    fun jumpToCfi(chapter: Int, cfi: String, onHandled: () -> Unit) {
+        if (chapter !in chapters.indices || !cfi.startsWith("epubcfi(")) return
+        pendingJumpCfi = cfi
+        pendingJumpChapter = chapter
+        pendingJumpCallback = onHandled
+        if (!started) return
+        if (chapter != chapterIndex) {
+            loadChapter(chapter, endOfChapter = false)
+        } else if (loaded) {
+            restorePendingJump()
+        }
+    }
+
+    fun navigateToChapter(chapter: Int, onHandled: () -> Unit) {
+        if (chapter !in chapters.indices) return
+        if (!started) {
+            pendingChapterNavigation = chapter
+            pendingChapterCallback = onHandled
+            return
+        }
+        if (chapter == chapterIndex && loaded) {
+            pageIndex = 0
+            goToCssPage(pageIndex)
+            onHandled()
+            return
+        }
+        pendingChapterNavigation = chapter
+        pendingChapterCallback = onHandled
+        loadChapter(chapter, endOfChapter = false)
+    }
+
+    private fun restorePendingJump() {
+        if (!loaded) return
+        val cfi = pendingJumpCfi ?: return
+        restorePageFromCfi(cfi) { restoredPage ->
+            pendingJumpCfi = null
+            pendingJumpChapter = null
+            pageIndex = (restoredPage ?: pageIndex).coerceIn(0, pageCount - 1)
+            goToCssPage(pageIndex)
+            pendingJumpCallback?.invoke()
+            pendingJumpCallback = null
+        }
+    }
+
+    private fun captureSelection() {
+        val selectedChapter = chapterIndex
+        evaluateJavascript(selectionCfiScript()) { result ->
+            if (result == null || result == "null") {
+                lastSelectionKey = ""
+                return@evaluateJavascript
+            }
+            try {
+                val serialized = JSONTokener(result).nextValue() as? String ?: return@evaluateJavascript
+                val payload = JSONObject(serialized)
+                val start = payload.optString("start")
+                val end = payload.optString("end")
+                val text = payload.optString("text").trim()
+                if (start.isBlank() || end.isBlank() || text.isBlank()) return@evaluateJavascript
+                val range = buildEpubCfiRange(start, end) ?: return@evaluateJavascript
+                val key = "$start|$end|$text"
+                if (key == lastSelectionKey) return@evaluateJavascript
+                lastSelectionKey = key
+                onTextSelected(
+                    ReaderTextSelection(
+                        cfiRange = range,
+                        cfiStart = start,
+                        cfiEnd = end,
+                        selectedText = text,
+                        chapterIndex = selectedChapter,
+                    ),
+                )
+            } catch (error: JSONException) {
+                Log.w("EpubReader", "Could not read selected EPUB text", error)
+            }
+        }
+    }
+
+    private fun cfiAndSnippetAtVisibleTextScript(): String {
+        val spineStep = (chapters[chapterIndex].spineIndex + 1) * 2 + 4
+        return """
+            (function() {
+              ${cfiPointFunction(spineStep)}
+              var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+              var textNode;
+              var foundRange = null;
+              var snippet = '';
+              while ((textNode = walker.nextNode())) {
+                if (!textNode.nodeValue || !textNode.nodeValue.trim()) continue;
+                var probe = document.createRange();
+                probe.selectNodeContents(textNode);
+                var rects = probe.getClientRects();
+                for (var i = 0; i < rects.length; i++) {
+                  if (rects[i].width > 1 && rects[i].height > 1 &&
+                      rects[i].right > 4 && rects[i].left < window.innerWidth - 4 &&
+                      rects[i].bottom > 20 && rects[i].top < window.innerHeight - 20) {
+                    foundRange = document.createRange();
+                    foundRange.setStart(textNode, 0);
+                    foundRange.collapse(true);
+                    snippet = textNode.nodeValue.replace(/\s+/g, ' ').trim().slice(0, 110);
+                    break;
+                  }
+                }
+                if (foundRange) break;
+              }
+              var cfi = (foundRange && foundRange.startContainer.nodeType === Node.TEXT_NODE)
+                ? cfiPoint(foundRange.startContainer, foundRange.startOffset)
+                : '';
+              return JSON.stringify({cfi: cfi, snippet: snippet});
+            })();
+        """.trimIndent()
+    }
+
+    private fun selectionCfiScript(): String {
+        val spineStep = (chapters[chapterIndex].spineIndex + 1) * 2 + 4
+        return """
+            (function() {
+              ${cfiPointFunction(spineStep)}
+              var selection = window.getSelection();
+              if (!selection || selection.isCollapsed || !selection.toString().trim()) return null;
+              var range = selection.getRangeAt(0);
+              var start = cfiPoint(range.startContainer, range.startOffset);
+              var end = cfiPoint(range.endContainer, range.endOffset);
+              if (!start || !end) return null;
+              return JSON.stringify({start: start, end: end, text: selection.toString().trim()});
+            })();
+        """.trimIndent()
+    }
+
+    private fun cfiPointFunction(spineStep: Int): String = """
+        function cfiPoint(node, offset) {
+          var steps = [];
+          while (node && node !== document.documentElement) {
+            var parent = node.parentNode;
+            if (!parent) return '';
+            var precedingElements = 0;
+            var precedingTexts = 0;
+            for (var sibling = parent.firstChild; sibling && sibling !== node; sibling = sibling.nextSibling) {
+              if (sibling.nodeType === Node.ELEMENT_NODE) precedingElements++;
+              else if (sibling.nodeType === Node.TEXT_NODE) precedingTexts++;
+            }
+            if (node.nodeType === Node.TEXT_NODE) {
+              steps.unshift(String(precedingElements * 2 + precedingTexts * 2 + 1) + ':' + offset);
+            } else if (node.nodeType === Node.ELEMENT_NODE) {
+              steps.unshift(String(precedingElements * 2 + precedingTexts * 2 + 2));
+            } else return '';
+            node = parent;
+          }
+          return 'epubcfi(/6/$spineStep!/4/' + steps.join('/') + ')';
+        }
+    """.trimIndent()
+
+    private fun restorePageFromCfiScript(cfi: String): String {
+        val safeCfi = JSONObject.quote(cfi)
+        return """
+            (function() {
+              var cfi = $safeCfi;
+              var marker = cfi.indexOf('!');
+              if (marker < 0) return null;
+              var path = cfi.substring(marker + 1).replace(/\)+$/, '');
+              var steps = path.split('/').filter(Boolean);
+              if (steps[0] !== '4') return null;
+              var node = document.documentElement;
+              var textOffset = 0;
+              for (var i = 1; i < steps.length; i++) {
+                var match = steps[i].match(/^(\d+)(?::(\d+))?$/);
+                if (!match) return null;
+                var step = Number(match[1]);
+                var targetIndex = step % 2 === 0 ? step / 2 - 1 : (step - 1) / 2;
+                var childIndex = 0;
+                var candidate = null;
+                var sibling = node.firstChild;
+                while (sibling) {
+                  if (sibling.nodeType === Node.ELEMENT_NODE || sibling.nodeType === Node.TEXT_NODE) {
+                    if (childIndex === targetIndex) {
+                      candidate = sibling;
+                      break;
+                    }
+                    childIndex++;
+                  }
+                  sibling = sibling.nextSibling;
+                }
+                node = candidate;
+                if (!node) return null;
+                if (step % 2 === 1) {
+                  textOffset = match[2] ? Number(match[2]) : 0;
+                }
+                if (match[2]) break;
+              }
+              if (node.nodeType !== Node.TEXT_NODE) return null;
+              var range = document.createRange();
+              range.setStart(node, Math.min(textOffset, node.length));
+              range.collapse(true);
+              var rect = range.getBoundingClientRect();
+              if (!rect || (!rect.width && !rect.height)) return null;
+              var bodyRect = document.body.getBoundingClientRect();
+              var vw = Math.max(1, window.__librePageWidth || window.innerWidth || 360);
+              return Math.max(0, Math.floor((rect.left - bodyRect.left) / vw));
+            })();
+        """.trimIndent()
+    }
+
+    private fun renderAnnotationsScript(payload: String): String {
+        val safePayload = JSONObject.quote(payload)
+        return """
+            (function() {
+              if (!window.CSS || !CSS.highlights || typeof Highlight === 'undefined') return false;
+              var items = JSON.parse($safePayload);
+              var old = window.__readerHighlightNames || [];
+              old.forEach(function(name) { CSS.highlights.delete(name); });
+              var styleId = '__reader_highlight_styles';
+              var oldStyle = document.getElementById(styleId);
+              if (oldStyle) oldStyle.remove();
+              var style = document.createElement('style');
+              style.id = styleId;
+              var rules = [];
+              var names = [];
+              function point(value) {
+                var bang = value.indexOf('!');
+                if (bang < 0) return null;
+                var path = value.substring(bang + 1).replace(/\)+$/, '');
+                var steps = path.split('/').filter(Boolean);
+                if (steps.shift() !== '4') return null;
+                var node = document.documentElement;
+                var offset = 0;
+                for (var i = 0; i < steps.length; i++) {
+                  var match = steps[i].match(/^(\d+)(?::(\d+))?$/);
+                  if (!match) return null;
+                  var step = Number(match[1]);
+                  var index = step % 2 === 0 ? step / 2 - 1 : (step - 1) / 2;
+                  var childIndex = 0;
+                  var candidate = null;
+                  for (var child = node.firstChild; child; child = child.nextSibling) {
+                    if (child.nodeType !== Node.ELEMENT_NODE && child.nodeType !== Node.TEXT_NODE) continue;
+                    if (childIndex++ === index) { candidate = child; break; }
+                  }
+                  if (!candidate) return null;
+                  node = candidate;
+                  if (match[2]) { offset = Number(match[2]); break; }
+                }
+                return node.nodeType === Node.TEXT_NODE
+                  ? {node: node, offset: Math.min(offset, node.length)}
+                  : null;
+              }
+              items.forEach(function(item, index) {
+                var body = item.cfi.substring(8, item.cfi.length - 1);
+                var endpoints = body.split(',');
+                if (endpoints.length !== 2) return;
+                var left = point(endpoints[0]);
+                var right = point(endpoints[1]);
+                if (!left || !right) return;
+                try {
+                  var range = document.createRange();
+                  range.setStart(left.node, left.offset);
+                  range.setEnd(right.node, right.offset);
+                  var name = 'reader_annotation_' + index;
+                  CSS.highlights.set(name, new Highlight(range));
+                  names.push(name);
+                  var color = /^#[0-9A-Fa-f]{6}$/.test(item.color) ? item.color : '#EED286';
+                  rules.push('::highlight(' + name + '){background-color:' +
+                    (item.underline ? 'transparent' : color) +
+                    ';text-decoration:' + (item.underline ? 'underline' : 'none') +
+                    ';text-decoration-color:' + color + '}');
+                } catch (error) {
+                  console.warn('Could not render annotation ' + item.id, error);
+                }
+              });
+              style.textContent = rules.join('\n');
+              document.head.appendChild(style);
+              window.__readerHighlightNames = names;
+              return true;
+            })();
+        """.trimIndent()
+    }
+}
+
+// ============================================================================
+// PDF Reader Composable & Aspect-Preserving Fit-Center High-DPI Page View
+// ============================================================================
+
+@Composable
+private fun PdfReader(
+    book: BookEntity,
+    initialPage: Int,
+    pageTurn: String,
+    palette: LibrePalette,
+    annotationJumpRequest: String,
+    onAnnotationJumpHandled: () -> Unit,
+    zoomCommandScale: Float,
+    zoomCommandToken: Int,
+    onZoomChanged: (Float) -> Unit,
+    onCenterTap: () -> Unit,
+    onPageChanged: (Int) -> Unit,
+) {
+    val context = LocalContext.current
+    val pageView = remember(book.path) { PdfPageView(context) }
+    val host = remember(book.path) {
+        ReaderPageCurlHost(
+            context = context,
+            reader = pageView,
+            initialMode = pageTurn,
+            canTurn = { delta ->
+                val next = pageView.pageIndexValue + delta
+                next in 0 until pageView.pageCountValue
+            },
+            onCenterTapCallback = onCenterTap,
+            onZoomChangedCallback = onZoomChanged,
+            onTurnImmediate = { delta ->
+                val next = pageView.pageIndexValue + delta
+                if (next in 0 until pageView.pageCountValue) {
+                    pageView.turnTo(next)
+                }
+            },
+        )
+    }
+
+    LaunchedEffect(book.path, book.assetId) {
+        val resolved = runCatching {
+            ReaderFileResolver.resolve(context, book.path, book.assetId, "source.pdf")
+        }.getOrNull()
+        pageView.open(resolved?.absolutePath ?: book.path, initialPage)
+    }
+
+    LaunchedEffect(annotationJumpRequest, book.path) {
+        if (annotationJumpRequest.isBlank()) return@LaunchedEffect
+        val target = annotationJumpRequest.substringAfter('|', "")
+            .removePrefix("pdfpage:")
+            .toIntOrNull()
+            ?: annotationJumpRequest.substringBefore('|').toIntOrNull()
+        if (target != null) {
+            pageView.turnTo(target)
+            onAnnotationJumpHandled()
+        }
+    }
+
+    DisposableEffect(pageView) {
+        onDispose { pageView.close() }
+    }
+
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { host },
+        update = { view ->
+            view.onCenterTapCallback = onCenterTap
+            view.onZoomChangedCallback = onZoomChanged
+            view.updateMode(pageTurn)
+            view.setThemeColors(
+                backgroundArgb = palette.pageBackground.toArgb(),
+                paperSurfaceArgb = palette.surface.toArgb(),
+            )
+            view.applyZoomCommand(zoomCommandScale, zoomCommandToken)
+            pageView.setPageBackgroundColor(palette.pageBackground.toArgb(), palette.outline.toArgb())
+            pageView.onPageChanged = onPageChanged
+        },
+    )
+}
+
+private class PdfPageView(context: Context) : View(context) {
+    private var descriptor: ParcelFileDescriptor? = null
+    private var renderer: PdfRenderer? = null
+    private var bitmap: Bitmap? = null
+    private var pageIndex = 0
+    private var bgColor: Int = Color.parseColor("#F7F2E7")
+    private var borderColor: Int = Color.parseColor("#C9CEBF")
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = resources.displayMetrics.density
+    }
+    private val destRect = RectF()
+
+    val pageIndexValue: Int get() = pageIndex
+    val pageCountValue: Int get() = renderer?.pageCount ?: 0
+    var onPageChanged: (Int) -> Unit = {}
+
+    fun setPageBackgroundColor(backgroundArgb: Int, outlineArgb: Int) {
+        if (bgColor != backgroundArgb || borderColor != outlineArgb) {
+            bgColor = backgroundArgb
+            borderColor = outlineArgb
+            borderPaint.color = outlineArgb
+            invalidate()
+        }
+    }
+
+    fun open(path: String, page: Int) {
+        close()
+        try {
+            val file = File(path)
+            if (!file.isFile) return
+            descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            renderer = PdfRenderer(descriptor!!)
+            val total = renderer!!.pageCount
+            if (total <= 0) return
+            pageIndex = page.coerceIn(0, total - 1)
+            renderCurrentPage()
+            onPageChanged(pageIndex)
+        } catch (e: Exception) {
+            Log.w("PdfReader", "Unable to open PDF at $path", e)
+            invalidate()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && renderer != null) {
+            renderCurrentPage()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(bgColor)
+        val bmp = bitmap ?: return
+        if (bmp.isRecycled || width <= 0 || height <= 0) return
+
+        val density = resources.displayMetrics.density
+        val padH = 12f * density
+        val padTop = 36f * density
+        val padBottom = 34f * density
+        val availW = (width - 2f * padH).coerceAtLeast(1f)
+        val availH = (height - padTop - padBottom).coerceAtLeast(1f)
+
+        val scale = min(availW / bmp.width.toFloat(), availH / bmp.height.toFloat())
+        val drawW = bmp.width * scale
+        val drawH = bmp.height * scale
+        val left = padH + (availW - drawW) / 2f
+        val top = padTop + (availH - drawH) / 2f
+        destRect.set(left, top, left + drawW, top + drawH)
+
+        canvas.drawBitmap(bmp, null, destRect, bitmapPaint)
+        borderPaint.color = borderColor
+        canvas.drawRect(destRect, borderPaint)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean = true
+
+    fun turnTo(next: Int) {
+        val count = renderer?.pageCount ?: return
+        if (next !in 0 until count) return
+        pageIndex = next
+        renderCurrentPage()
+        onPageChanged(pageIndex)
+    }
+
+    private fun renderCurrentPage() {
+        val pdfRenderer = renderer ?: return
+        if (pageIndex !in 0 until pdfRenderer.pageCount) return
+        val page = pdfRenderer.openPage(pageIndex)
+        try {
+            val viewW = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+            val viewH = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+            // Render at crisp display resolution (up to 2400px longest edge for sharp pinch-zoom)
+            val baseScale = min(
+                viewW.toFloat() / page.width.coerceAtLeast(1),
+                viewH.toFloat() / page.height.coerceAtLeast(1),
+            ) * 1.6f
+            val maxEdgeScale = 2400f / max(page.width, page.height).coerceAtLeast(1)
+            val renderScale = min(baseScale, maxEdgeScale).coerceAtLeast(1f)
+
+            val targetW = (page.width * renderScale).roundToInt().coerceAtLeast(1)
+            val targetH = (page.height * renderScale).roundToInt().coerceAtLeast(1)
+
+            val previous = bitmap
+            val fresh = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            fresh.eraseColor(Color.WHITE)
+            page.render(fresh, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap = fresh
+            previous?.recycle()
+        } finally {
+            page.close()
+        }
+        invalidate()
+    }
+
+    fun close() {
+        bitmap?.recycle()
+        bitmap = null
+        runCatching { renderer?.close() }
+        renderer = null
+        runCatching { descriptor?.close() }
+        descriptor = null
+    }
+}

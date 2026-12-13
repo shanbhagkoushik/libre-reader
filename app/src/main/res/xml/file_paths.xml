@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="books" path="books/" />
+    <files-path name="covers" path="covers/" />
+    <files-path name="temp" path="temp/" />
+    <cache-path name="cache" path="." />
+    <external-files-path name="external_books" path="Books/" />
+    <external-files-path name="external_covers" path="Covers/" />
+    <external-cache-path name="external_cache" path="." />
+</paths>

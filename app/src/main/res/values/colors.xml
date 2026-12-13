@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Primary colors -->
+    <color name="primary">#FFBD462C</color>
+    <color name="purple_200">#FFFF9478</color>
+    <color name="purple_500">#FFBD462C</color>
+    <color name="purple_700">#FF27392F</color>
+
+    <!-- Secondary colors -->
+    <color name="teal_200">#FFDCE5D5</color>
+    <color name="teal_700">#FF355A49</color>
+
+    <!-- Error colors -->
+    <color name="error">#FFBD462C</color>
+
+    <!-- Surface colors -->
+    <color name="white">#FFFFFFFF</color>
+    <color name="black">#FF000000</color>
+    <color name="background">#FFF7F2E7</color>
+    <color name="surface">#FFECE6D8</color>
+    <color name="surface_variant">#FFDCE5D5</color>
+
+    <!-- Text colors -->
+    <color name="on_primary">#FF000000</color>
+    <color name="on_secondary">#FF000000</color>
+    <color name="on_background">#FFFFFFFF</color>
+    <color name="on_surface">#FFFFFFFF</color>
+    <color name="on_error">#FF000000</color>
+
+    <!-- Highlight colors -->
+    <color name="highlight_yellow">#FFFFFF00</color>
+    <color name="highlight_green">#FF00FF00</color>
+    <color name="highlight_blue">#FF0000FF</color>
+    <color name="highlight_pink">#FFFF00FF</color>
+    <color name="highlight_purple">#FF800080</color>
+
+    <!-- Reading themes -->
+    <color name="theme_light_bg">#FFFFFFFF</color>
+    <color name="theme_light_text">#FF000000</color>
+    <color name="theme_dark_bg">#FF121212</color>
+    <color name="theme_dark_text">#FFFFFFFF</color>
+    <color name="theme_sepia_bg">#FFFDF3E7</color>
+    <color name="theme_sepia_text">#FF3E2723</color>
+
+    <!-- Widget colors -->
+    <color name="widget_background">#FF1E1E1E</color>
+    <color name="widget_text_primary">#FFFFFFFF</color>
+    <color name="widget_text_secondary">#FFB0B0B0</color>
+    <color name="widget_primary">#FF6200EE</color>
+    <color name="widget_accent">#FFFF6D00</color>
+    <color name="widget_success">#FF4CAF50</color>
+    <color name="widget_progress_track">#FF3C3C3C</color>
+</resources>
