@@ -177,7 +177,7 @@ fun SettingsHubScreen(
                     style = LibreTextStyles.Label16Medium.copy(color = palette.primaryText),
                 )
                 Text(
-                    text = "Version 0.1 (Not stable)",
+                    text = "Version 0.2 (Not stable)",
                     style = LibreTextStyles.Caption12.copy(color = palette.secondaryText),
                 )
             }
