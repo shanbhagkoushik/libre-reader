@@ -82,9 +82,39 @@ class ReaderPositionTest {
         val prepared = prepareEpubChapterHtml(raw)
         assertFalse(prepared.contains("<?xml"))
         assertFalse(prepared.contains("width=1200"))
+        assertTrue(prepared.contains("<!DOCTYPE html>"))
         assertTrue(prepared.contains("id=\"__libre_viewport\""))
         assertTrue(prepared.contains("width=device-width, initial-scale=1.0"))
         assertTrue(prepared.contains("<body><p>Chapter paragraph</p></body>"))
+    }
+
+    @Test
+    fun prepareEpubChapterHtmlPreInjectsInitialPaginationCssAndValidFontStack() {
+        val pagedCss = buildInitialEpubPaginationCss(
+            ReaderTypographySettings(
+                fontChoice = LibreFontChoice.LITERATA,
+                pageTurnStyle = "Flip",
+            ),
+        )
+        val scrollCss = buildInitialEpubPaginationCss(
+            ReaderTypographySettings(
+                fontChoice = LibreFontChoice.LITERATA,
+                pageTurnStyle = "Scroll",
+            ),
+        )
+
+        val prepared = prepareEpubChapterHtml(
+            rawHtml = "<html><head><title>Ch 1</title></head><body><p>Text</p></body></html>",
+            initialCss = pagedCss,
+        )
+
+        assertTrue(prepared.startsWith("<!DOCTYPE html>"))
+        assertTrue(prepared.contains("<style id=\"__libre_reader_layout\">"))
+        assertTrue(prepared.contains("overflow: hidden !important"))
+        assertTrue(prepared.contains("touch-action: none !important"))
+        assertTrue(prepared.contains("\"Noto Serif\""))
+        assertFalse(prepared.contains("'Noto Serif'"))
+        assertTrue(scrollCss.contains("overflow-y: auto !important"))
     }
 
     @Test

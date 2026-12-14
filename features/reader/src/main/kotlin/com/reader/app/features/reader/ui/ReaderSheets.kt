@@ -106,9 +106,9 @@ enum class LibreFontChoice(
     val cssStack: String,
     val composeFamily: FontFamily,
 ) {
-    LITERATA("Literata", "Literata", "Literary serif", "Georgia, 'Noto Serif', serif", FontFamily.Serif),
-    OUTFIT("Outfit", "Outfit", "Geometric sans", "'Roboto', system-ui, sans-serif", FontFamily.SansSerif),
-    CLASSIC("Classic", "Baskerville", "Warm book serif", "'Times New Roman', serif", FontFamily.Serif),
+    LITERATA("Literata", "Literata", "Literary serif", "Georgia, \"Noto Serif\", serif", FontFamily.Serif),
+    OUTFIT("Outfit", "Outfit", "Geometric sans", "Roboto, system-ui, sans-serif", FontFamily.SansSerif),
+    CLASSIC("Classic", "Baskerville", "Warm book serif", "Baskerville, \"Times New Roman\", serif", FontFamily.Serif),
     MONO("Mono", "JetBrains Mono", "Editorial mono", "monospace", FontFamily.Monospace);
 
     companion object {

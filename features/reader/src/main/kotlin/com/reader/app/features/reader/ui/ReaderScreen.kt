@@ -15,6 +15,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import android.view.GestureDetector
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -22,6 +23,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -223,36 +225,83 @@ internal fun computePaginatedPageCount(contentSpanPx: Float, viewportWidthPx: Fl
     return ceil((adjusted / safeViewport).toDouble()).toInt().coerceAtLeast(1)
 }
 
+internal fun buildInitialEpubPaginationCss(settings: ReaderTypographySettings): String {
+    val isScroll = settings.pageTurnStyle == "Scroll"
+    val theme = settings.pageTheme
+    val textAlign = if (settings.justifyText) "justify" else "left"
+    val fontWeight = if (settings.boldText) "600" else "400"
+    val marginPx = settings.pageMarginsDp.roundToInt().coerceIn(16, 64)
+    val overflowCss = if (isScroll) {
+        "height: auto !important; overflow-x: hidden !important; overflow-y: auto !important;"
+    } else {
+        "height: 100vh !important; width: 100vw !important; overflow: hidden !important; touch-action: none !important;"
+    }
+    return """
+        html {
+          margin: 0 !important;
+          padding: 0 !important;
+          background: ${theme.pageBackgroundHex} !important;
+          color: ${theme.primaryTextHex} !important;
+          $overflowCss
+        }
+        body {
+          margin: 0 !important;
+          padding: 40px ${marginPx}px 38px ${marginPx}px !important;
+          box-sizing: border-box !important;
+          background: ${theme.pageBackgroundHex} !important;
+          color: ${theme.primaryTextHex} !important;
+          font-family: ${settings.fontChoice.cssStack} !important;
+          font-size: ${settings.fontSize.roundToInt()}px !important;
+          font-weight: $fontWeight !important;
+          line-height: ${settings.lineSpacing} !important;
+          letter-spacing: ${settings.letterSpacingPx}px !important;
+          word-spacing: ${settings.wordSpacingPx}px !important;
+          text-align: $textAlign !important;
+        }
+    """.trimIndent()
+}
+
 /**
- * Prepares raw EPUB XHTML/HTML so WebView renders with a mobile `device-width` viewport
- * instead of Android WebView's 980px fallback desktop viewport, while keeping `<body>` DOM
+ * Prepares raw EPUB XHTML/HTML so WebView renders in Standards Mode with a mobile
+ * `device-width` viewport and initial pagination CSS, while keeping `<body>` DOM
  * child indices untouched for full EPUB CFI compatibility.
  */
-internal fun prepareEpubChapterHtml(rawHtml: String): String {
+internal fun prepareEpubChapterHtml(rawHtml: String, initialCss: String = ""): String {
     val withoutXmlDecl = rawHtml.replaceFirst(
         Regex("""^\s*<\?xml[^>]*\?>""", RegexOption.IGNORE_CASE),
         "",
-    )
-    val withoutOldViewport = withoutXmlDecl.replace(
+    ).trimStart()
+    val withDoctype = if (withoutXmlDecl.startsWith("<!DOCTYPE", ignoreCase = true)) {
+        withoutXmlDecl
+    } else {
+        "<!DOCTYPE html>\n$withoutXmlDecl"
+    }
+    val withoutOldViewport = withDoctype.replace(
         Regex("""<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*/?>""", RegexOption.IGNORE_CASE),
         "",
     )
     val viewportTag =
         """<meta id="__libre_viewport" name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no" />"""
+    val styleTag = if (initialCss.isNotBlank()) {
+        """<style id="__libre_reader_layout">$initialCss</style>"""
+    } else {
+        ""
+    }
+    val headInjection = "$viewportTag$styleTag"
 
     val headRegex = Regex("""<head(\s[^>]*)?>""", RegexOption.IGNORE_CASE)
     val headMatch = headRegex.find(withoutOldViewport)
     if (headMatch != null) {
-        return withoutOldViewport.replaceRange(headMatch.range, "${headMatch.value}$viewportTag")
+        return withoutOldViewport.replaceRange(headMatch.range, "${headMatch.value}$headInjection")
     }
 
     val htmlRegex = Regex("""<html(\s[^>]*)?>""", RegexOption.IGNORE_CASE)
     val htmlMatch = htmlRegex.find(withoutOldViewport)
     if (htmlMatch != null) {
-        return withoutOldViewport.replaceRange(htmlMatch.range, "${htmlMatch.value}<head>$viewportTag</head>")
+        return withoutOldViewport.replaceRange(htmlMatch.range, "${htmlMatch.value}<head>$headInjection</head>")
     }
 
-    return "<!DOCTYPE html><html><head>$viewportTag</head><body>$withoutOldViewport</body></html>"
+    return "<!DOCTYPE html><html><head>$headInjection</head><body>$withoutOldViewport</body></html>"
 }
 
 @HiltViewModel
@@ -1184,9 +1233,14 @@ open class ReaderPageCurlHost(
     private var downTimeMs = 0L
     private var multiTouchSeen = false
     private var isPanningZoom = false
+    private var isBlockingVerticalScroll = false
+    private var isHorizontalSwipe = false
+    private var isSlideDragging = false
     private var isInteractiveCurlDragging = false
     private var activeCurlDelta = 0
     private var lastInteractiveProgress = 0f
+    private var activeSlideDelta = 0
+    private var lastSlideDx = 0f
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -1224,19 +1278,11 @@ open class ReaderPageCurlHost(
                 if (curlView.isCurling) return true
                 val w = width.coerceAtLeast(1).toFloat()
                 val zoomed = zoomScale > 1.04f
-                if (!zoomed && turnMode != "Scroll") {
-                    when {
-                        e.x < w * 0.24f -> {
-                            triggerAnimatedTurn(-1)
-                            return true
-                        }
-                        e.x > w * 0.76f -> {
-                            triggerAnimatedTurn(1)
-                            return true
-                        }
-                    }
+                // Edge taps are handled immediately in ACTION_UP when unzoomed & paginated;
+                // center 40% zone (or anywhere while zoomed/scrolling) toggles the Reading Dock.
+                if (zoomed || turnMode == "Scroll" || e.x in (w * 0.30f)..(w * 0.70f)) {
+                    onCenterTapCallback()
                 }
-                onCenterTapCallback()
                 return true
             }
 
@@ -1255,6 +1301,8 @@ open class ReaderPageCurlHost(
 
     init {
         clipChildren = true
+        isFocusable = true
+        isFocusableInTouchMode = true
         addView(
             reader,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
@@ -1283,6 +1331,22 @@ open class ReaderPageCurlHost(
         animateZoomTo(clamped, targetPanX, targetPanY)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && turnMode != "Scroll" && zoomScale <= 1.04f) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                    triggerAnimatedTurn(1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> {
+                    triggerAnimatedTurn(-1)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (curlView.isCurling && !isInteractiveCurlDragging) {
             return true
@@ -1300,9 +1364,14 @@ open class ReaderPageCurlHost(
                 downTimeMs = SystemClock.uptimeMillis()
                 multiTouchSeen = false
                 isPanningZoom = false
+                isBlockingVerticalScroll = false
+                isHorizontalSwipe = false
+                isSlideDragging = false
                 isInteractiveCurlDragging = false
                 activeCurlDelta = 0
                 lastInteractiveProgress = 0f
+                activeSlideDelta = 0
+                lastSlideDx = 0f
                 super.dispatchTouchEvent(event)
                 return true
             }
@@ -1319,6 +1388,11 @@ open class ReaderPageCurlHost(
                     curlView.settleInteractiveCurl(completeTurn = false) {
                         if (restoreDelta != 0) onTurnImmediate(-restoreDelta)
                     }
+                }
+                if (isSlideDragging) {
+                    isSlideDragging = false
+                    activeSlideDelta = 0
+                    reader.animate().translationX(panX).alpha(1f).setDuration(140L).start()
                 }
                 return true
             }
@@ -1350,37 +1424,80 @@ open class ReaderPageCurlHost(
                     }
                 }
 
-                // 2) Interactive OpenGL 3D page curl when in Flip mode at 1x scale
-                if (zoomScale <= 1.03f && turnMode == "Flip") {
-                    if (!isInteractiveCurlDragging &&
-                        abs(totalDx) > touchSlop * 1.15f &&
-                        abs(totalDx) > abs(totalDy) * 1.2f
-                    ) {
-                        val delta = if (totalDx < 0f) 1 else -1
-                        if (canTurn(delta)) {
-                            cancelChildTouch(event)
-                            isInteractiveCurlDragging = true
-                            activeCurlDelta = delta
-                            val w = width.coerceAtLeast(1).toFloat()
-                            val p = (abs(totalDx) / (w * 0.85f)).coerceIn(0.01f, 0.96f)
-                            lastInteractiveProgress = p
-                            val snapshot = captureReader()
-                            curlView.beginInteractiveCurl(
-                                snapshot = snapshot,
-                                forward = delta > 0,
-                                initialProgress = p,
-                                onReadyToAdvanceUnderneath = {
-                                    onTurnImmediate(delta)
-                                },
-                            )
-                            return true
-                        }
-                    } else if (isInteractiveCurlDragging) {
+                // 2) In paginated modes (Flip / Slide / Fade) at 1x scale, lock out native browser
+                // vertical scrolling cleanly and route horizontal drags directly to page turns.
+                if (zoomScale <= 1.03f && turnMode != "Scroll") {
+                    if (isBlockingVerticalScroll) {
+                        return true
+                    }
+
+                    if (isInteractiveCurlDragging) {
                         val w = width.coerceAtLeast(1).toFloat()
                         val signedDrag = if (activeCurlDelta > 0) (downX - event.x) else (event.x - downX)
                         val p = (signedDrag / (w * 0.85f)).coerceIn(0.005f, 0.98f)
                         lastInteractiveProgress = p
                         curlView.updateCurlProgress(p)
+                        return true
+                    }
+
+                    if (isSlideDragging) {
+                        val w = width.coerceAtLeast(1).toFloat()
+                        lastSlideDx = totalDx
+                        val clamped = totalDx.coerceIn(-w * 0.92f, w * 0.92f)
+                        reader.translationX = panX + clamped
+                        return true
+                    }
+
+                    if (isHorizontalSwipe) {
+                        return true
+                    }
+
+                    if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy) * 0.85f) {
+                        val delta = if (totalDx < 0f) 1 else -1
+                        if (!canTurn(delta)) {
+                            isHorizontalSwipe = true
+                            cancelChildTouch(event)
+                            return true
+                        }
+                        when (turnMode) {
+                            "Flip" -> {
+                                cancelChildTouch(event)
+                                isInteractiveCurlDragging = true
+                                activeCurlDelta = delta
+                                val w = width.coerceAtLeast(1).toFloat()
+                                val p = (abs(totalDx) / (w * 0.85f)).coerceIn(0.01f, 0.96f)
+                                lastInteractiveProgress = p
+                                val snapshot = captureReader()
+                                curlView.beginInteractiveCurl(
+                                    snapshot = snapshot,
+                                    forward = delta > 0,
+                                    initialProgress = p,
+                                    onReadyToAdvanceUnderneath = {
+                                        onTurnImmediate(delta)
+                                    },
+                                )
+                                return true
+                            }
+                            "Slide" -> {
+                                cancelChildTouch(event)
+                                isSlideDragging = true
+                                activeSlideDelta = delta
+                                lastSlideDx = totalDx
+                                reader.translationX = panX + totalDx
+                                return true
+                            }
+                            else -> {
+                                cancelChildTouch(event)
+                                isHorizontalSwipe = true
+                                return true
+                            }
+                        }
+                    }
+
+                    // Block vertical drag so paginated chapters never scroll vertically like a webpage
+                    if (abs(totalDy) > touchSlop && abs(totalDy) > abs(totalDx) * 1.15f) {
+                        isBlockingVerticalScroll = true
+                        cancelChildTouch(event)
                         return true
                     }
                 }
@@ -1391,19 +1508,69 @@ open class ReaderPageCurlHost(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val canceled = event.actionMasked == MotionEvent.ACTION_CANCEL
+                val w = width.coerceAtLeast(1).toFloat()
+                val elapsed = (SystemClock.uptimeMillis() - downTimeMs).coerceAtLeast(1L)
+                val dx = event.x - downX
+                val dy = event.y - downY
+
                 if (isInteractiveCurlDragging) {
                     isInteractiveCurlDragging = false
                     val delta = activeCurlDelta
                     activeCurlDelta = 0
-                    val elapsed = (SystemClock.uptimeMillis() - downTimeMs).coerceAtLeast(1L)
-                    val flickSpeedPxPerSec = abs(event.x - downX) * 1000f / elapsed.toFloat()
+                    val flickSpeedPxPerSec = abs(dx) * 1000f / elapsed.toFloat()
                     val shouldComplete = !canceled &&
-                        (lastInteractiveProgress >= 0.18f || (lastInteractiveProgress >= 0.05f && flickSpeedPxPerSec > 620f))
+                        (lastInteractiveProgress >= 0.14f || (lastInteractiveProgress >= 0.04f && flickSpeedPxPerSec > 420f))
                     curlView.settleInteractiveCurl(completeTurn = shouldComplete) { completed ->
                         if (!completed && delta != 0) {
                             onTurnImmediate(-delta)
                         }
                     }
+                    return true
+                }
+
+                if (isSlideDragging) {
+                    isSlideDragging = false
+                    val delta = if (lastSlideDx < 0f) 1 else -1
+                    activeSlideDelta = 0
+                    val flickSpeedPxPerSec = abs(lastSlideDx) * 1000f / elapsed.toFloat()
+                    val shouldComplete = !canceled && canTurn(delta) &&
+                        (abs(lastSlideDx) >= w * 0.14f || (abs(lastSlideDx) >= touchSlop && flickSpeedPxPerSec > 420f))
+                    if (shouldComplete) {
+                        val exitOffset = if (delta > 0) -w else w
+                        reader.animate()
+                            .translationX(panX + exitOffset)
+                            .setDuration(140L)
+                            .setInterpolator(DecelerateInterpolator())
+                            .withEndAction {
+                                onTurnImmediate(delta)
+                                reader.translationX = panX - exitOffset * 0.35f
+                                reader.animate()
+                                    .translationX(panX)
+                                    .setDuration(150L)
+                                    .setInterpolator(DecelerateInterpolator())
+                                    .start()
+                            }
+                            .start()
+                    } else {
+                        reader.animate()
+                            .translationX(panX)
+                            .setDuration(140L)
+                            .setInterpolator(DecelerateInterpolator())
+                            .start()
+                    }
+                    return true
+                }
+
+                if (isHorizontalSwipe) {
+                    isHorizontalSwipe = false
+                    if (!canceled && zoomScale <= 1.03f && turnMode != "Scroll") {
+                        triggerAnimatedTurn(if (dx < 0f) 1 else -1)
+                    }
+                    return true
+                }
+
+                if (isBlockingVerticalScroll) {
+                    isBlockingVerticalScroll = false
                     return true
                 }
 
@@ -1415,15 +1582,25 @@ open class ReaderPageCurlHost(
                     return true
                 }
 
-                // Non-Flip horizontal swipe turns (Slide / Fade)
-                if (!canceled && zoomScale <= 1.03f && turnMode != "Scroll" && turnMode != "Flip") {
-                    val dx = event.x - downX
-                    val dy = event.y - downY
-                    val duration = SystemClock.uptimeMillis() - downTimeMs
-                    if (abs(dx) >= touchSlop * 2.2f && abs(dx) > abs(dy) * 1.2f && duration < 700L) {
-                        cancelChildTouch(event)
-                        triggerAnimatedTurn(if (dx < 0f) 1 else -1)
-                        return true
+                // Instant KOReader/Moon+ left (30%) and right (30%) edge-tap page turns (0ms delay)
+                if (!canceled &&
+                    zoomScale <= 1.04f &&
+                    turnMode != "Scroll" &&
+                    abs(dx) < touchSlop &&
+                    abs(dy) < touchSlop &&
+                    elapsed < ViewConfiguration.getLongPressTimeout()
+                ) {
+                    when {
+                        event.x < w * 0.30f -> {
+                            cancelChildTouch(event)
+                            triggerAnimatedTurn(-1)
+                            return true
+                        }
+                        event.x > w * 0.70f -> {
+                            cancelChildTouch(event)
+                            triggerAnimatedTurn(1)
+                            return true
+                        }
                     }
                 }
 
@@ -1666,13 +1843,31 @@ private class EpubReaderView(
         settings.allowFileAccess = true
         settings.allowFileAccessFromFileURLs = true
         settings.allowUniversalAccessFromFileURLs = false
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
+        settings.useWideViewPort = false
+        settings.loadWithOverviewMode = false
         settings.textZoom = 100
         setBackgroundColor(Color.TRANSPARENT)
         isHorizontalScrollBarEnabled = false
         isVerticalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
+
+        addJavascriptInterface(
+            object {
+                @JavascriptInterface
+                fun onPagesRemeasured(newPages: Int) {
+                    post {
+                        if (!loaded || currentSettings.pageTurnStyle == "Scroll") return@post
+                        val safePages = newPages.coerceAtLeast(1)
+                        if (safePages != pageCount) {
+                            pageCount = safePages
+                            pageIndex = pageIndex.coerceIn(0, pageCount - 1)
+                            goToCssPage(pageIndex)
+                        }
+                    }
+                }
+            },
+            "LibreBridge",
+        )
 
         webViewClient = object : WebViewClient() {
             override fun onReceivedError(
@@ -1737,9 +1932,47 @@ private class EpubReaderView(
 
         webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                if (message != null && message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    Log.e("EpubReaderJS", "${message.message()} (line ${message.lineNumber()})")
+                }
                 return true
             }
         }
+    }
+
+    override fun scrollTo(x: Int, y: Int) {
+        if (currentSettings.pageTurnStyle != "Scroll") {
+            super.scrollTo(0, 0)
+        } else {
+            super.scrollTo(x, y)
+        }
+    }
+
+    override fun overScrollBy(
+        deltaX: Int,
+        deltaY: Int,
+        scrollX: Int,
+        scrollY: Int,
+        scrollRangeX: Int,
+        scrollRangeY: Int,
+        maxOverScrollX: Int,
+        maxOverScrollY: Int,
+        isTouchEvent: Boolean,
+    ): Boolean {
+        if (currentSettings.pageTurnStyle != "Scroll") {
+            return false
+        }
+        return super.overScrollBy(
+            deltaX,
+            deltaY,
+            scrollX,
+            scrollY,
+            scrollRangeX,
+            scrollRangeY,
+            maxOverScrollX,
+            maxOverScrollY,
+            isTouchEvent,
+        )
     }
 
     fun canTurn(delta: Int): Boolean {
@@ -1854,25 +2087,32 @@ private class EpubReaderView(
         val s = currentSettings
         val theme = s.pageTheme
         val isScroll = s.pageTurnStyle == "Scroll"
-        val textAlign = if (s.justifyText) "justify" else "left"
-        val fontWeight = if (s.boldText) "600" else "400"
         val marginPx = s.pageMarginsDp.roundToInt().coerceIn(16, 64)
-        val colMode = s.columnsMode
+
+        val configJson = JSONObject()
+            .put("bg", theme.pageBackgroundHex)
+            .put("fg", theme.primaryTextHex)
+            .put("acc", theme.accentHex)
+            .put("fontStack", s.fontChoice.cssStack)
+            .put("fontSizePx", s.fontSize.roundToInt())
+            .put("fontWeight", if (s.boldText) "600" else "400")
+            .put("lineSpacing", s.lineSpacing.toDouble())
+            .put("letterSpacingPx", s.letterSpacingPx.toDouble())
+            .put("wordSpacingPx", s.wordSpacingPx.toDouble())
+            .put("textAlign", if (s.justifyText) "justify" else "left")
+            .put("marginPx", marginPx)
+            .put("colMode", s.columnsMode)
+            .put("isScroll", isScroll)
+            .toString()
 
         val script = """
-            (function() {
-              var bg = '${theme.pageBackgroundHex}';
-              var fg = '${theme.primaryTextHex}';
-              var sec = '${theme.secondaryTextHex}';
-              var acc = '${theme.accentHex}';
+            (function(cfg) {
               var vw = Math.max(240, window.innerWidth || document.documentElement.clientWidth || 360);
               var vh = Math.max(320, window.innerHeight || document.documentElement.clientHeight || 640);
-              var isScroll = $isScroll;
-              var rawMargin = $marginPx;
-              var twoCols = ('$colMode' === 'Two') || ('$colMode' === 'Auto' && vw >= 620);
+              var twoCols = (cfg.colMode === 'Two') || (cfg.colMode === 'Auto' && vw >= 620);
               var m = twoCols
-                ? Math.min(rawMargin, Math.max(16, Math.floor(vw * 0.07)))
-                : Math.min(rawMargin, Math.max(16, Math.floor(vw * 0.18)));
+                ? Math.min(cfg.marginPx, Math.max(16, Math.floor(vw * 0.07)))
+                : Math.min(cfg.marginPx, Math.max(16, Math.floor(vw * 0.18)));
               var topPad = 40;
               var botPad = 38;
               var colCount = twoCols ? 2 : 1;
@@ -1887,35 +2127,35 @@ private class EpubReaderView(
                 (document.head || document.documentElement).appendChild(styleEl);
               }
 
-              var baseRules = [
+              var rules = [
                 'html {',
                 '  margin: 0 !important;',
                 '  padding: 0 !important;',
-                '  width: 100% !important;',
-                '  background: ' + bg + ' !important;',
-                '  color: ' + fg + ' !important;',
-                isScroll ? '  height: auto !important; overflow-x: hidden !important; overflow-y: auto !important;'
-                         : '  height: 100vh !important; overflow: hidden !important;',
+                '  background: ' + cfg.bg + ' !important;',
+                '  color: ' + cfg.fg + ' !important;',
+                cfg.isScroll
+                  ? '  width: 100% !important; position: static !important; height: auto !important; overflow-x: hidden !important; overflow-y: auto !important; touch-action: pan-y !important;'
+                  : '  position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: ' + vw + 'px !important; height: ' + vh + 'px !important; overflow: hidden !important; touch-action: none !important;',
                 '}',
                 'body {',
                 '  margin: 0 !important;',
                 '  box-sizing: border-box !important;',
-                '  background: ' + bg + ' !important;',
-                '  color: ' + fg + ' !important;',
-                '  font-family: ${s.fontChoice.cssStack} !important;',
-                '  font-size: ${s.fontSize.roundToInt()}px !important;',
-                '  font-weight: ' + '$fontWeight' + ' !important;',
-                '  line-height: ${s.lineSpacing} !important;',
-                '  letter-spacing: ${s.letterSpacingPx}px !important;',
-                '  word-spacing: ${s.wordSpacingPx}px !important;',
-                '  text-align: $textAlign !important;',
+                '  background: ' + cfg.bg + ' !important;',
+                '  color: ' + cfg.fg + ' !important;',
+                '  font-family: ' + cfg.fontStack + ' !important;',
+                '  font-size: ' + cfg.fontSizePx + 'px !important;',
+                '  font-weight: ' + cfg.fontWeight + ' !important;',
+                '  line-height: ' + cfg.lineSpacing + ' !important;',
+                '  letter-spacing: ' + cfg.letterSpacingPx + 'px !important;',
+                '  word-spacing: ' + cfg.wordSpacingPx + 'px !important;',
+                '  text-align: ' + cfg.textAlign + ' !important;',
                 '  overflow-wrap: break-word !important;',
                 '  word-break: normal !important;',
-                isScroll
+                cfg.isScroll
                   ? ('  width: 100% !important; min-height: 100vh !important; height: auto !important;' +
                      '  padding: ' + topPad + 'px ' + m + 'px ' + (botPad + 24) + 'px ' + m + 'px !important;' +
                      '  column-count: auto !important; column-width: auto !important; transform: none !important;')
-                  : ('  width: ' + vw + 'px !important; height: ' + vh + 'px !important;' +
+                  : ('  width: ' + vw + 'px !important; height: ' + vh + 'px !important; min-height: ' + vh + 'px !important; max-height: ' + vh + 'px !important;' +
                      '  padding: ' + topPad + 'px ' + m + 'px ' + botPad + 'px ' + m + 'px !important;' +
                      '  column-fill: auto !important;' +
                      '  column-count: ' + colCount + ' !important;' +
@@ -1924,10 +2164,11 @@ private class EpubReaderView(
                      '  overflow: visible !important;' +
                      '  will-change: transform;'),
                 '}',
+                'body > div, body > section, body > article, body > main { height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; }',
                 'body * { max-width: 100% !important; box-sizing: border-box; color: inherit; }',
-                'a { color: ' + acc + ' !important; text-decoration: none; }',
+                'a { color: ' + cfg.acc + ' !important; text-decoration: none; }',
                 'p, li, blockquote, dd { line-height: inherit !important; font-size: inherit !important; }',
-                'h1, h2, h3, h4, h5, h6 { color: ' + fg + ' !important; break-after: avoid; line-height: 1.3 !important; }',
+                'h1, h2, h3, h4, h5, h6 { color: ' + cfg.fg + ' !important; break-after: avoid; line-height: 1.3 !important; }',
                 'img, svg, video, canvas, figure {',
                 '  max-width: 100% !important;',
                 '  max-height: ' + Math.max(180, vh - topPad - botPad - 24) + 'px !important;',
@@ -1938,34 +2179,69 @@ private class EpubReaderView(
                 'pre, table { overflow-x: auto !important; white-space: pre-wrap !important; }'
               ].join('\n');
 
-              styleEl.textContent = baseRules;
+              styleEl.textContent = rules;
               window.__librePageWidth = vw;
-              window.__libreIsScroll = isScroll;
+              window.__libreMarginPx = m;
+              window.__libreIsScroll = cfg.isScroll;
 
-              if (isScroll) {
+              if (!window.__libreTouchLockInstalled) {
+                window.__libreTouchLockInstalled = true;
+                document.addEventListener('touchmove', function(e) {
+                  if (!window.__libreIsScroll && e.cancelable) {
+                    e.preventDefault();
+                  }
+                }, { passive: false });
+              }
+
+              if (cfg.isScroll) {
                 document.body.style.transform = 'none';
+                window.__librePageCount = 1;
                 return 1;
               }
 
               window.scrollTo(0, 0);
               document.body.style.transform = 'translate3d(0px, 0px, 0px)';
+              void document.body.offsetHeight;
 
-              var range = document.createRange();
-              range.selectNodeContents(document.body);
-              var contentRect = range.getBoundingClientRect();
-              var bodyRect = document.body.getBoundingClientRect();
-              var spanRight = Math.max(
-                document.body.scrollWidth || 0,
-                document.documentElement.scrollWidth || 0,
-                contentRect.right - bodyRect.left
-              );
-              var pages = Math.max(1, Math.ceil((spanRight - 2) / vw));
+              function measurePagesNow() {
+                var savedTransform = document.body.style.transform;
+                document.body.style.transform = 'translate3d(0px, 0px, 0px)';
+                var range = document.createRange();
+                range.selectNodeContents(document.body);
+                var contentRect = range.getBoundingClientRect();
+                var bodyRect = document.body.getBoundingClientRect();
+                var spanRight = Math.max(
+                  document.body.scrollWidth || 0,
+                  document.documentElement.scrollWidth || 0,
+                  contentRect.right - bodyRect.left
+                );
+                document.body.style.transform = savedTransform || 'translate3d(0px, 0px, 0px)';
+                var edgeTolerance = Math.max(4, Math.floor(m * 0.4));
+                return Math.max(1, Math.ceil((spanRight - edgeTolerance) / vw));
+              }
+
+              var pages = measurePagesNow();
               window.__librePageCount = pages;
+
+              document.querySelectorAll('img').forEach(function(img) {
+                if (!img.complete && !img.__libreHooked) {
+                  img.__libreHooked = true;
+                  img.addEventListener('load', function() {
+                    if (window.__libreIsScroll) return;
+                    var updated = measurePagesNow();
+                    window.__librePageCount = updated;
+                    if (window.LibreBridge && window.LibreBridge.onPagesRemeasured) {
+                      window.LibreBridge.onPagesRemeasured(updated);
+                    }
+                  }, { once: true });
+                }
+              });
+
               return pages;
-            })();
+            })($configJson);
         """.trimIndent()
 
-        scrollTo(0, 0)
+        super.scrollTo(0, 0)
         evaluateJavascript(script) { rawResult ->
             val count = rawResult?.trim('"')?.toIntOrNull()?.coerceAtLeast(1) ?: 1
             onMeasured(count)
@@ -2009,7 +2285,10 @@ private class EpubReaderView(
             }.getOrElse {
                 "<html><body><h3>Unable to render this chapter</h3><p>${it.message.orEmpty()}</p></body></html>"
             }
-            val preparedDocument = prepareEpubChapterHtml(rawHtml)
+            val preparedDocument = prepareEpubChapterHtml(
+                rawHtml = rawHtml,
+                initialCss = buildInitialEpubPaginationCss(currentSettings),
+            )
             post {
                 val baseUrl = chapterFile.parentFile?.toURI()?.toString().orEmpty() + "/"
                 loadDataWithBaseURL(baseUrl, preparedDocument, "text/html", "UTF-8", null)
