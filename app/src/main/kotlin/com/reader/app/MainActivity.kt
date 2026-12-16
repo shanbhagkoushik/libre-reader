@@ -6,6 +6,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -14,6 +17,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -30,6 +34,8 @@ import com.reader.app.features.annotations.viewmodel.AnnotationsViewModel
 import com.reader.app.features.library.importer.BookImportViewModel
 import com.reader.app.features.library.navigation.LibraryRoutes
 import com.reader.app.features.library.navigation.libraryGraph
+import com.reader.app.features.library.viewmodel.CollectionViewModel
+import com.reader.app.features.library.viewmodel.LibraryViewModel
 import com.reader.app.features.reader.ui.ReaderAnnotationKind
 import com.reader.app.features.reader.ui.ReaderAnnotationMark
 import com.reader.app.features.reader.ui.ReaderBookmarkItem
@@ -73,6 +79,8 @@ class MainActivity : ComponentActivity() {
 fun MainScreen(initialUri: Uri? = null) {
     val navController = rememberNavController()
     val importViewModel: BookImportViewModel = hiltViewModel()
+    val libraryViewModel: LibraryViewModel = hiltViewModel()
+    val collectionViewModel: CollectionViewModel = hiltViewModel()
 
     LaunchedEffect(initialUri) {
         initialUri?.let(importViewModel::import)
@@ -91,8 +99,15 @@ fun MainScreen(initialUri: Uri? = null) {
     NavHost(
         navController = navController,
         startDestination = LibraryRoutes.SPLASH,
+        enterTransition = { fadeIn(animationSpec = tween(160)) },
+        exitTransition = { fadeOut(animationSpec = tween(140)) },
+        popEnterTransition = { fadeIn(animationSpec = tween(160)) },
+        popExitTransition = { fadeOut(animationSpec = tween(140)) },
     ) {
         libraryGraph(
+            libraryViewModel = libraryViewModel,
+            collectionViewModel = collectionViewModel,
+            importViewModel = importViewModel,
             onSplashFinished = {
                 navController.navigate(LibraryRoutes.HOME) {
                     popUpTo(LibraryRoutes.SPLASH) { inclusive = true }
@@ -131,35 +146,56 @@ fun MainScreen(initialUri: Uri? = null) {
             }
             val annotations by annotationsViewModel.annotations.collectAsStateWithLifecycle()
 
-            val activeAnnotations = annotations.filterNot { it.isDeleted }
-            val bookmarks = activeAnnotations
-                .filter { it.type == AnnotationType.BOOKMARK }
-                .map { bm ->
-                    ReaderBookmarkItem(
-                        id = bm.id,
-                        chapterIndex = bm.chapterIndex,
-                        cfi = bm.cfiRange,
-                        snippet = bm.locationContext.ifBlank { bm.selectedText },
-                        createdDate = bm.createdDate,
-                    )
-                }
-            val highlights = activeAnnotations
-                .filter {
-                    it.type == AnnotationType.HIGHLIGHT ||
-                        it.type == AnnotationType.NOTE ||
-                        it.type == AnnotationType.UNDERLINE
-                }
-                .map { hl ->
-                    ReaderHighlightItem(
-                        id = hl.id,
-                        chapterIndex = hl.chapterIndex,
-                        cfi = hl.cfiStart.ifBlank { hl.cfiRange },
-                        selectedText = hl.selectedText,
-                        noteText = hl.noteText,
-                        colorHex = hl.color.cssColor,
-                        createdDate = hl.createdDate,
-                    )
-                }
+            val activeAnnotations = remember(annotations) { annotations.filterNot { it.isDeleted } }
+            val bookmarks = remember(activeAnnotations) {
+                activeAnnotations
+                    .filter { it.type == AnnotationType.BOOKMARK }
+                    .map { bm ->
+                        ReaderBookmarkItem(
+                            id = bm.id,
+                            chapterIndex = bm.chapterIndex,
+                            cfi = bm.cfiRange,
+                            snippet = bm.locationContext.ifBlank { bm.selectedText },
+                            createdDate = bm.createdDate,
+                        )
+                    }
+            }
+            val highlights = remember(activeAnnotations) {
+                activeAnnotations
+                    .filter {
+                        it.type == AnnotationType.HIGHLIGHT ||
+                            it.type == AnnotationType.NOTE ||
+                            it.type == AnnotationType.UNDERLINE
+                    }
+                    .map { hl ->
+                        ReaderHighlightItem(
+                            id = hl.id,
+                            chapterIndex = hl.chapterIndex,
+                            cfi = hl.cfiStart.ifBlank { hl.cfiRange },
+                            selectedText = hl.selectedText,
+                            noteText = hl.noteText,
+                            colorHex = hl.color.cssColor,
+                            createdDate = hl.createdDate,
+                        )
+                    }
+            }
+            val annotationMarks = remember(activeAnnotations) {
+                activeAnnotations
+                    .filterNot { it.cfiRange.startsWith("pdfpage:") }
+                    .filter {
+                        it.type == AnnotationType.HIGHLIGHT ||
+                            it.type == AnnotationType.NOTE ||
+                            it.type == AnnotationType.UNDERLINE
+                    }
+                    .map {
+                        ReaderAnnotationMark(
+                            id = it.id,
+                            cfiRange = it.cfiRange,
+                            color = it.color.cssColor,
+                            underline = it.type == AnnotationType.UNDERLINE,
+                        )
+                    }
+            }
 
             ReaderScreen(
                 assetId = assetId,
@@ -234,21 +270,7 @@ fun MainScreen(initialUri: Uri? = null) {
                 onAnnotationJumpHandled = {
                     backStackEntry.savedStateHandle["annotation_jump"] = ""
                 },
-                annotationMarks = activeAnnotations
-                    .filterNot { it.cfiRange.startsWith("pdfpage:") }
-                    .filter {
-                        it.type == AnnotationType.HIGHLIGHT ||
-                            it.type == AnnotationType.NOTE ||
-                            it.type == AnnotationType.UNDERLINE
-                    }
-                    .map {
-                        ReaderAnnotationMark(
-                            id = it.id,
-                            cfiRange = it.cfiRange,
-                            color = it.color.cssColor,
-                            underline = it.type == AnnotationType.UNDERLINE,
-                        )
-                    },
+                annotationMarks = annotationMarks,
             )
         }
 

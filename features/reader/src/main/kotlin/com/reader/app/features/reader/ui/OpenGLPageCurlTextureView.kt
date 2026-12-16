@@ -49,6 +49,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     @Volatile
     private var surfaceReady = false
     @Volatile
+    private var glInitFailed = false
+    @Volatile
     private var surfaceWidth = 1
     @Volatile
     private var surfaceHeight = 1
@@ -67,6 +69,15 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var hasUploadedTexture = false
 
     private var activeAnimator: ValueAnimator? = null
+    private var pendingGlReadyAction: (() -> Unit)? = null
+    private var pendingGlFallbackAction: (() -> Unit)? = null
+    private val pendingFallbackRunnable = Runnable {
+        val fallback = pendingGlFallbackAction
+        pendingGlReadyAction = null
+        pendingGlFallbackAction = null
+        fallback?.invoke()
+    }
+
     var isCurling: Boolean = false
         private set
 
@@ -78,6 +89,18 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var shaderProgram = 0
     private var pageTextureId = 0
+    private var uploadedTexWidth = 0
+    private var uploadedTexHeight = 0
+
+    // Cached GLES20 attribute & uniform locations (glThread only)
+    private var posLoc = -1
+    private var uvLoc = -1
+    private var texLoc = -1
+    private var progLoc = -1
+    private var dirLoc = -1
+    private var cylLoc = -1
+    private var paperLoc = -1
+    private var aspectLoc = -1
 
     private val quadBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(16 * 4)
@@ -99,9 +122,12 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private val drawFrameRunnable = Runnable { drawGlFrame() }
 
     init {
+        // Keep TextureView permanently VISIBLE with alpha=1f so SurfaceTexture is always created
+        // and updated cleanly; idle GL buffer stays cleared to transparent (0,0,0,0).
         isOpaque = false
+        visibility = View.VISIBLE
+        alpha = 1f
         surfaceTextureListener = this
-        visibility = View.INVISIBLE
     }
 
     override fun onTouchEvent(event: MotionEvent?): Boolean = false
@@ -110,6 +136,12 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         paperColorR = ((colorInt shr 16) and 0xFF) / 255f
         paperColorG = ((colorInt shr 8) and 0xFF) / 255f
         paperColorB = (colorInt and 0xFF) / 255f
+    }
+
+    private fun cancelPendingGlAction() {
+        removeCallbacks(pendingFallbackRunnable)
+        pendingGlReadyAction = null
+        pendingGlFallbackAction = null
     }
 
     /**
@@ -122,31 +154,55 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         snapshot: Bitmap,
         forward: Boolean,
         initialProgress: Float = 0.01f,
+        recycleSnapshotAfterUpload: Boolean = false,
         onReadyToAdvanceUnderneath: () -> Unit,
     ) {
         activeAnimator?.cancel()
         activeAnimator = null
+        cancelPendingGlAction()
+
+        val startCurl: (Handler) -> Unit = { handler ->
+            isCurling = true
+            renderDirection = if (forward) 1f else -1f
+            renderProgress = 0f
+
+            handler.post {
+                uploadSnapshotOnGlThread(snapshot, recycleSnapshotAfterUpload)
+                drawGlFrame()
+                post {
+                    onReadyToAdvanceUnderneath()
+                    updateCurlProgress(initialProgress)
+                }
+            }
+        }
 
         val handler = glHandler
-        if (!surfaceReady || handler == null) {
-            if (!snapshot.isRecycled) snapshot.recycle()
+        if (surfaceReady && handler != null) {
+            startCurl(handler)
+            return
+        }
+
+        if (!isAttachedToWindow || glInitFailed) {
+            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
             onReadyToAdvanceUnderneath()
             return
         }
 
-        isCurling = true
-        visibility = View.VISIBLE
-        renderDirection = if (forward) 1f else -1f
-        renderProgress = 0f
-
-        handler.post {
-            uploadSnapshotOnGlThread(snapshot)
-            drawGlFrame()
-            post {
+        // Queue while GL context initialization completes on the first frames after attach
+        pendingGlReadyAction = {
+            val readyHandler = glHandler
+            if (surfaceReady && readyHandler != null) {
+                startCurl(readyHandler)
+            } else {
+                if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
                 onReadyToAdvanceUnderneath()
-                updateCurlProgress(initialProgress)
             }
         }
+        pendingGlFallbackAction = {
+            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
+            onReadyToAdvanceUnderneath()
+        }
+        postDelayed(pendingFallbackRunnable, 120L)
     }
 
     fun updateCurlProgress(progress: Float) {
@@ -169,7 +225,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         val start = renderProgress.coerceIn(0f, 1f)
         val target = if (completeTurn) 1f else 0f
         val distance = kotlin.math.abs(target - start)
-        val durationMs = (180L + (distance * 260f).toLong()).coerceIn(140L, 420L)
+        val durationMs = (150L + (distance * 210f).toLong()).coerceIn(120L, 330L)
 
         activeAnimator = ValueAnimator.ofFloat(start, target).apply {
             duration = durationMs
@@ -194,47 +250,72 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     fun performAnimatedCurl(
         snapshot: Bitmap,
         forward: Boolean,
+        recycleSnapshotAfterUpload: Boolean = false,
         onReadyToAdvanceUnderneath: () -> Unit,
         onFinished: () -> Unit = {},
     ) {
         activeAnimator?.cancel()
         activeAnimator = null
+        cancelPendingGlAction()
+
+        val startCurl: (Handler) -> Unit = { handler ->
+            isCurling = true
+            renderDirection = if (forward) 1f else -1f
+            renderProgress = 0f
+
+            handler.post {
+                uploadSnapshotOnGlThread(snapshot, recycleSnapshotAfterUpload)
+                drawGlFrame()
+                post {
+                    onReadyToAdvanceUnderneath()
+                    activeAnimator = ValueAnimator.ofFloat(0.0f, 1f).apply {
+                        duration = 340L
+                        interpolator = curlInterpolator
+                        addUpdateListener { anim ->
+                            updateCurlProgress(anim.animatedValue as Float)
+                        }
+                        addListener(object : AnimatorListenerAdapter() {
+                            override fun onAnimationEnd(animation: Animator) {
+                                activeAnimator = null
+                                clearOverlay()
+                                onFinished()
+                            }
+                        })
+                        start()
+                    }
+                }
+            }
+        }
 
         val handler = glHandler
-        if (!surfaceReady || handler == null) {
-            if (!snapshot.isRecycled) snapshot.recycle()
+        if (surfaceReady && handler != null) {
+            startCurl(handler)
+            return
+        }
+
+        if (!isAttachedToWindow || glInitFailed) {
+            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
             onReadyToAdvanceUnderneath()
             onFinished()
             return
         }
 
-        isCurling = true
-        visibility = View.VISIBLE
-        renderDirection = if (forward) 1f else -1f
-        renderProgress = 0f
-
-        handler.post {
-            uploadSnapshotOnGlThread(snapshot)
-            drawGlFrame()
-            post {
+        pendingGlReadyAction = {
+            val readyHandler = glHandler
+            if (surfaceReady && readyHandler != null) {
+                startCurl(readyHandler)
+            } else {
+                if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
                 onReadyToAdvanceUnderneath()
-                activeAnimator = ValueAnimator.ofFloat(0.01f, 1f).apply {
-                    duration = 430L
-                    interpolator = curlInterpolator
-                    addUpdateListener { anim ->
-                        updateCurlProgress(anim.animatedValue as Float)
-                    }
-                    addListener(object : AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: Animator) {
-                            activeAnimator = null
-                            clearOverlay()
-                            onFinished()
-                        }
-                    })
-                    start()
-                }
+                onFinished()
             }
         }
+        pendingGlFallbackAction = {
+            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
+            onReadyToAdvanceUnderneath()
+            onFinished()
+        }
+        postDelayed(pendingFallbackRunnable, 120L)
     }
 
     private fun clearOverlay() {
@@ -247,11 +328,6 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                 EGL14.eglSwapBuffers(eglDisplay, eglSurface)
             }
-            post {
-                if (!isCurling) {
-                    visibility = View.INVISIBLE
-                }
-            }
         }
     }
 
@@ -262,6 +338,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
         surfaceWidth = width.coerceAtLeast(1)
         surfaceHeight = height.coerceAtLeast(1)
+        glInitFailed = false
         val thread = HandlerThread("LibreGLCurlThread").also { it.start() }
         val handler = Handler(thread.looper)
         glThread = thread
@@ -283,6 +360,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
         activeAnimator?.cancel()
         activeAnimator = null
+        cancelPendingGlAction()
         surfaceReady = false
         isCurling = false
         val thread = glThread
@@ -308,11 +386,18 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private fun initGlOnThread(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
         try {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (eglDisplay === EGL14.EGL_NO_DISPLAY) return
+            if (eglDisplay === EGL14.EGL_NO_DISPLAY) {
+                markGlInitFailed()
+                return
+            }
             val version = IntArray(2)
-            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                markGlInitFailed()
+                return
+            }
 
             val configAttribs = intArrayOf(
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
                 EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
@@ -327,9 +412,13 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
                 numConfigs[0] <= 0
             ) {
+                markGlInitFailed()
                 return
             }
-            val config = configs[0] ?: return
+            val config = configs[0] ?: run {
+                markGlInitFailed()
+                return
+            }
 
             val contextAttribs = intArrayOf(
                 EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
@@ -350,12 +439,31 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 surfaceAttribs,
                 0,
             )
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                markGlInitFailed()
+                return
+            }
 
             shaderProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+            if (shaderProgram == 0) {
+                markGlInitFailed()
+                return
+            }
+
+            posLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
+            uvLoc = GLES20.glGetAttribLocation(shaderProgram, "aTexCoord")
+            texLoc = GLES20.glGetUniformLocation(shaderProgram, "uTexture")
+            progLoc = GLES20.glGetUniformLocation(shaderProgram, "uProgress")
+            dirLoc = GLES20.glGetUniformLocation(shaderProgram, "uDirection")
+            cylLoc = GLES20.glGetUniformLocation(shaderProgram, "uCylinderX")
+            paperLoc = GLES20.glGetUniformLocation(shaderProgram, "uPaperColor")
+            aspectLoc = GLES20.glGetUniformLocation(shaderProgram, "uAspect")
+
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
             pageTextureId = texIds[0]
+            uploadedTexWidth = 0
+            uploadedTexHeight = 0
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pageTextureId)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -368,24 +476,52 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             GLES20.glClearColor(0f, 0f, 0f, 0f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-            surfaceReady = shaderProgram != 0
+            surfaceReady = true
+            glInitFailed = false
+
+            post {
+                val queued = pendingGlReadyAction
+                removeCallbacks(pendingFallbackRunnable)
+                pendingGlReadyAction = null
+                pendingGlFallbackAction = null
+                queued?.invoke()
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize OpenGL ES 2.0 page curl", t)
-            surfaceReady = false
+            markGlInitFailed()
         }
     }
 
-    private fun uploadSnapshotOnGlThread(bitmap: Bitmap) {
+    private fun markGlInitFailed() {
+        surfaceReady = false
+        glInitFailed = true
+        post {
+            val fallback = pendingGlFallbackAction
+            cancelPendingGlAction()
+            fallback?.invoke()
+        }
+    }
+
+    private fun uploadSnapshotOnGlThread(bitmap: Bitmap, recycleAfterUpload: Boolean) {
         if (bitmap.isRecycled || pageTextureId == 0) return
         try {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pageTextureId)
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-            hasUploadedTexture = true
+            synchronized(bitmap) {
+                if (bitmap.isRecycled) return
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pageTextureId)
+                if (uploadedTexWidth == bitmap.width && uploadedTexHeight == bitmap.height) {
+                    GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+                } else {
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                    uploadedTexWidth = bitmap.width
+                    uploadedTexHeight = bitmap.height
+                }
+                hasUploadedTexture = true
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "Unable to upload page snapshot texture", t)
             hasUploadedTexture = false
         } finally {
-            if (!bitmap.isRecycled) {
+            if (recycleAfterUpload && !bitmap.isRecycled) {
                 bitmap.recycle()
             }
         }
@@ -406,16 +542,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
 
         GLES20.glUseProgram(shaderProgram)
 
-        val posLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
-        val uvLoc = GLES20.glGetAttribLocation(shaderProgram, "aTexCoord")
-        val texLoc = GLES20.glGetUniformLocation(shaderProgram, "uTexture")
-        val progLoc = GLES20.glGetUniformLocation(shaderProgram, "uProgress")
-        val dirLoc = GLES20.glGetUniformLocation(shaderProgram, "uDirection")
-        val cylLoc = GLES20.glGetUniformLocation(shaderProgram, "uCylinderX")
-        val paperLoc = GLES20.glGetUniformLocation(shaderProgram, "uPaperColor")
-
         val p = renderProgress.coerceIn(0f, 1f)
         val cylAxis = computePageCurlCylinderAxis(p)
+        val aspect = surfaceWidth.toFloat() / surfaceHeight.coerceAtLeast(1).toFloat()
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pageTextureId)
@@ -424,6 +553,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         GLES20.glUniform1f(dirLoc, renderDirection)
         GLES20.glUniform1f(cylLoc, cylAxis)
         GLES20.glUniform3f(paperLoc, paperColorR, paperColorG, paperColorB)
+        if (aspectLoc >= 0) {
+            GLES20.glUniform1f(aspectLoc, aspect)
+        }
 
         quadBuffer.position(0)
         GLES20.glEnableVertexAttribArray(posLoc)
@@ -446,10 +578,20 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 GLES20.glDeleteTextures(1, intArrayOf(pageTextureId), 0)
                 pageTextureId = 0
             }
+            uploadedTexWidth = 0
+            uploadedTexHeight = 0
             if (shaderProgram != 0) {
                 GLES20.glDeleteProgram(shaderProgram)
                 shaderProgram = 0
             }
+            posLoc = -1
+            uvLoc = -1
+            texLoc = -1
+            progLoc = -1
+            dirLoc = -1
+            cylLoc = -1
+            paperLoc = -1
+            aspectLoc = -1
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(
                     eglDisplay,
@@ -536,6 +678,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             uniform float uDirection;
             uniform float uCylinderX;
             uniform vec3 uPaperColor;
+            uniform float uAspect;
             varying vec2 vUv;
 
             const float PI = 3.14159265;
@@ -549,16 +692,17 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             }
 
             vec4 castShadowColor(float distFromCrest) {
-                float fadeIn = smoothstep(0.0, 0.06, uProgress);
+                float fadeIn = smoothstep(0.0, 0.05, uProgress);
                 float fadeOut = smoothstep(1.0, 0.88, uProgress);
-                float alpha = 0.34 * exp(-max(distFromCrest, 0.0) * 15.0) * fadeIn * fadeOut;
+                float alpha = 0.38 * exp(-max(distFromCrest, 0.0) * 14.0) * fadeIn * fadeOut;
                 return vec4(SHADOW_RGB * alpha, alpha);
             }
 
             void main() {
                 float lx = (uDirection > 0.0) ? vUv.x : (1.0 - vUv.x);
-                // Gentle diagonal organic paper taper
-                float tilt = 0.045 * (vUv.y - 0.5) * sin(uProgress * PI);
+                // Gentle diagonal organic paper taper scaled for portrait/landscape aspect
+                float tiltMag = 0.048 * clamp(uAspect / 0.56, 0.7, 1.4);
+                float tilt = tiltMag * (vUv.y - 0.5) * sin(uProgress * PI);
                 float cylX = uCylinderX + tilt;
 
                 // 1) Uncovered next-page region behind the rolling cylinder
@@ -571,16 +715,18 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 if (lx > cylX) {
                     float sinTheta = clamp((lx - cylX) / R, 0.0, 1.0);
                     float theta = asin(sinTheta);
+                    float crestEdgeAA = 1.0 - smoothstep((cylX + R) - 0.003, cylX + R, lx);
 
                     // Upper-half backside wrapping over cylinder crest
                     float sUpper = cylX + R * (PI - theta);
                     if (sUpper <= 1.0) {
                         vec3 tex = texture2D(uTexture, mapUv(sUpper, vUv.y)).rgb;
                         vec3 paperBack = mix(tex, uPaperColor, 0.85);
-                        float diffuse = 0.78 + 0.22 * sin(theta);
-                        float spec = 0.11 * pow(sinTheta, 5.0);
+                        float diffuse = 0.76 + 0.24 * sin(theta);
+                        float spec = 0.13 * pow(sinTheta, 5.0);
                         vec3 lit = clamp(paperBack * diffuse + vec3(spec), 0.0, 1.0);
-                        gl_FragColor = vec4(lit, 1.0);
+                        vec4 shadow = castShadowColor(0.0);
+                        gl_FragColor = mix(shadow, vec4(lit, 1.0), crestEdgeAA);
                         return;
                     }
 
@@ -588,8 +734,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     float sLower = cylX + R * theta;
                     if (sLower <= 1.0) {
                         vec3 tex = texture2D(uTexture, mapUv(sLower, vUv.y)).rgb;
-                        float shade = 0.88 + 0.12 * cos(theta);
-                        gl_FragColor = vec4(tex * shade, 1.0);
+                        float shade = 0.87 + 0.13 * cos(theta);
+                        vec4 shadow = castShadowColor(0.0);
+                        gl_FragColor = mix(shadow, vec4(tex * shade, 1.0), crestEdgeAA);
                         return;
                     }
 
@@ -608,7 +755,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     float shade = 0.92 + 0.08 * exp(-foldDist * 9.0);
                     float paperRim = 0.08 * (1.0 - smoothstep(0.0, 0.008, edgeDist));
                     vec3 lit = clamp(paperBack * shade + vec3(paperRim), 0.0, 1.0);
-                    gl_FragColor = vec4(lit, 1.0);
+                    vec3 frontUnder = texture2D(uTexture, mapUv(lx, vUv.y)).rgb * 0.80;
+                    float flapAA = smoothstep(0.0, 0.003, edgeDist);
+                    gl_FragColor = vec4(mix(frontUnder, lit, flapAA), 1.0);
                     return;
                 }
 

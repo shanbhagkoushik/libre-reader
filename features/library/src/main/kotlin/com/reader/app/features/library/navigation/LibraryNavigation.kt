@@ -5,6 +5,7 @@ import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
+import com.reader.app.features.library.importer.BookImportViewModel
 import com.reader.app.features.library.stats.StatsScreen
 import com.reader.app.features.library.stats.StatsViewModel
 import com.reader.app.features.library.ui.screen.BookDetailScreen
@@ -26,6 +27,9 @@ import com.reader.app.ui.components.LibreNavTab
  * Library & top-level Libre Reader navigation graph.
  */
 fun NavGraphBuilder.libraryGraph(
+    libraryViewModel: LibraryViewModel? = null,
+    collectionViewModel: CollectionViewModel? = null,
+    importViewModel: BookImportViewModel? = null,
     onBookClick: (String) -> Unit = {},
     onCollectionClick: (String) -> Unit = {},
     onSeriesClick: (String) -> Unit = {},
@@ -46,7 +50,8 @@ fun NavGraphBuilder.libraryGraph(
 
     composable(route = LibraryRoutes.HOME) {
         HomeScreen(
-            viewModel = hiltViewModel<LibraryViewModel>(),
+            viewModel = libraryViewModel ?: hiltViewModel<LibraryViewModel>(),
+            importViewModel = importViewModel ?: hiltViewModel<BookImportViewModel>(),
             onReadBook = onReadBook,
             onSelectTab = onSelectTab,
             onSettingsClick = onSettingsClick,
@@ -55,7 +60,8 @@ fun NavGraphBuilder.libraryGraph(
 
     composable(route = LibraryRoutes.LIBRARY) {
         LibraryScreen(
-            viewModel = hiltViewModel<LibraryViewModel>(),
+            viewModel = libraryViewModel ?: hiltViewModel<LibraryViewModel>(),
+            importViewModel = importViewModel ?: hiltViewModel<BookImportViewModel>(),
             onBookClick = onBookClick,
             onCollectionClick = onCollectionClick,
             onSeriesClick = onSeriesClick,
@@ -83,7 +89,8 @@ fun NavGraphBuilder.libraryGraph(
 
     composable(route = LibraryRoutes.COLLECTIONS) {
         CollectionScreen(
-            viewModel = hiltViewModel<CollectionViewModel>(),
+            viewModel = collectionViewModel ?: hiltViewModel<CollectionViewModel>(),
+            libraryViewModel = libraryViewModel ?: hiltViewModel<LibraryViewModel>(),
             onCollectionClick = onCollectionClick,
             onCreateCollection = { /* Handled internally */ },
             onClose = onClose,

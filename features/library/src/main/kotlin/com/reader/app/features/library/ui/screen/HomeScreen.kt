@@ -68,11 +68,11 @@ fun HomeScreen(
     onSelectTab: (LibreNavTab) -> Unit,
     onSettingsClick: () -> Unit = {},
     modifier: Modifier = Modifier,
+    importViewModel: BookImportViewModel = hiltViewModel(),
 ) {
     val palette = LocalLibrePalette.current
     val allBooks by viewModel.allBooks.collectAsStateWithLifecycle()
 
-    val importViewModel: BookImportViewModel = hiltViewModel()
     val isImporting by importViewModel.isImporting.collectAsStateWithLifecycle()
     val importMessage by importViewModel.message.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }

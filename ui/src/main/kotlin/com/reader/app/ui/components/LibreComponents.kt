@@ -34,7 +34,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -630,8 +632,19 @@ fun LibreBookCoverArtwork(
     palette: LibrePalette = LocalLibrePalette.current,
 ) {
     val bgColor = remember(seed) { LibreDesignTokens.coverBackgroundFor(seed.ifBlank { title }) }
-    val hasCoverFile = remember(coverPath) {
-        coverPath.isNotBlank() && runCatching { File(coverPath).isFile }.getOrDefault(false)
+    var coverLoadFailed by remember(coverPath) { mutableStateOf(false) }
+    val showCoverImage = coverPath.isNotBlank() && !coverLoadFailed
+    val coverFile = remember(coverPath) {
+        if (coverPath.isNotBlank()) File(coverPath) else null
+    }
+    val formattedMiniTitle = remember(title) { title.uppercase() }
+    val formattedCoverTitle = remember(title) {
+        title.uppercase().split(" ")
+            .chunked(2)
+            .joinToString("\n") { it.joinToString(" ") }
+    }
+    val formattedAuthor = remember(author) {
+        author.ifBlank { "LIBRE EDITION" }.uppercase()
     }
 
     Box(
@@ -639,16 +652,17 @@ fun LibreBookCoverArtwork(
             .clip(RoundedCornerShape(cornerRadius))
             .background(bgColor),
     ) {
-        if (hasCoverFile) {
+        if (showCoverImage && coverFile != null) {
             AsyncImage(
-                model = File(coverPath),
+                model = coverFile,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                onError = { coverLoadFailed = true },
                 modifier = Modifier.fillMaxSize(),
             )
         } else if (compactMini) {
             Text(
-                text = title.uppercase(),
+                text = formattedMiniTitle,
                 style = LibreTextStyles.Micro10.copy(
                     fontFamily = com.reader.app.ui.theme.LibreReadingFontFamily,
                     color = LibreDesignTokens.CoverCreamInk,
@@ -667,9 +681,7 @@ fun LibreBookCoverArtwork(
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = title.uppercase().split(" ")
-                        .chunked(2)
-                        .joinToString("\n") { it.joinToString(" ") },
+                    text = formattedCoverTitle,
                     style = LibreTextStyles.BookCover22.copy(
                         color = LibreDesignTokens.CoverCreamInk,
                         fontSize = titleFontSize,
@@ -695,7 +707,7 @@ fun LibreBookCoverArtwork(
                             .background(LibreDesignTokens.CoverGoldRule),
                     )
                     Text(
-                        text = author.ifBlank { "LIBRE EDITION" }.uppercase(),
+                        text = formattedAuthor,
                         style = LibreTextStyles.Micro10.copy(
                             color = LibreDesignTokens.CoverCreamInk,
                             fontSize = authorFontSize,

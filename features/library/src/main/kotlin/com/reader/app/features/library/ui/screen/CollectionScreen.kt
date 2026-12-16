@@ -78,10 +78,10 @@ fun CollectionScreen(
     modifier: Modifier = Modifier,
     onReadBook: ((String) -> Unit)? = null,
     onSelectTab: ((LibreNavTab) -> Unit)? = null,
+    libraryViewModel: LibraryViewModel = hiltViewModel(),
 ) {
     val palette = LocalLibrePalette.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val libraryViewModel: LibraryViewModel = hiltViewModel()
     val allBooks by libraryViewModel.allBooks.collectAsStateWithLifecycle()
 
     var showCreateDialog by remember { mutableStateOf(false) }

@@ -137,10 +137,13 @@ class ReaderPositionTest {
     fun pageCurlCylinderAxisSweepsFromFlatStartToFullyUncoveredEnd() {
         val radius = 0.115f
         val startAxis = computePageCurlCylinderAxis(0f, radius)
+        val quarterAxis = computePageCurlCylinderAxis(0.25f, radius)
         val midAxis = computePageCurlCylinderAxis(0.5f, radius)
+        val threeQuarterAxis = computePageCurlCylinderAxis(0.75f, radius)
         val endAxis = computePageCurlCylinderAxis(1f, radius)
 
         assertEquals(1.0f, startAxis, 0.0001f)
+        assertTrue(startAxis > quarterAxis && quarterAxis > midAxis && midAxis > threeQuarterAxis && threeQuarterAxis > endAxis)
         assertTrue(midAxis in 0.1f..0.7f)
         assertTrue("End cylinder crest must clear left edge 0.0", endAxis + radius < 0f)
     }

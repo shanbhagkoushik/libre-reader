@@ -84,12 +84,12 @@ fun LibraryScreen(
     onSelectTab: ((LibreNavTab) -> Unit)? = null,
     onSettingsClick: () -> Unit = {},
     onStatsClick: () -> Unit = {},
+    importViewModel: BookImportViewModel = hiltViewModel(),
 ) {
     val palette = LocalLibrePalette.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
 
-    val importViewModel: BookImportViewModel = hiltViewModel()
     val isImporting by importViewModel.isImporting.collectAsStateWithLifecycle()
     val importMessage by importViewModel.message.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }

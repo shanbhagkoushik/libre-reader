@@ -14,6 +14,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import android.util.LruCache
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -90,15 +91,19 @@ import com.reader.app.ui.theme.LibreTextStyles
 import com.reader.app.ui.theme.LibreThemeController
 import com.reader.app.ui.theme.LocalLibrePalette
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -475,6 +480,9 @@ fun ReaderScreen(
     var pdfNoteText by remember { mutableStateOf("") }
 
     val lastProgressSavedAt = remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var latestEpubPosition by remember { mutableStateOf<EpubPosition?>(null) }
+    var epubPositionDirty by remember { mutableStateOf(false) }
+    var pdfPositionDirty by remember { mutableStateOf(false) }
 
     LaunchedEffect(assetId) {
         viewModel.load(assetId)
@@ -576,7 +584,40 @@ fun ReaderScreen(
     LaunchedEffect(assetId, state.progress?.lastPage, state.book?.isPdf) {
         if (state.book?.isPdf == true) {
             pdfPage = state.progress?.lastPage ?: 0
+            pdfPositionDirty = false
         }
+    }
+
+    // Debounced EPUB reading progress DB write
+    LaunchedEffect(assetId, state.book?.assetId, latestEpubPosition) {
+        val currentBook = state.book ?: return@LaunchedEffect
+        val position = latestEpubPosition ?: return@LaunchedEffect
+        if (currentBook.assetId != assetId || currentBook.isPdf || !epubPositionDirty) return@LaunchedEffect
+        delay(350L)
+        val now = System.currentTimeMillis()
+        val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
+        lastProgressSavedAt.longValue += seconds * 1000L
+        epubPositionDirty = false
+        viewModel.saveEpubProgress(
+            assetId = currentBook.assetId,
+            chapterIndex = position.chapterIndex,
+            chapterProgress = position.chapterProgress,
+            chapterCount = position.chapterCount,
+            currentCfi = position.currentCfi,
+            sessionSeconds = seconds,
+        )
+    }
+
+    // Debounced PDF reading progress DB write
+    LaunchedEffect(assetId, state.book?.assetId, pdfPage) {
+        val currentBook = state.book ?: return@LaunchedEffect
+        if (currentBook.assetId != assetId || !currentBook.isPdf || !pdfPositionDirty) return@LaunchedEffect
+        delay(300L)
+        val now = System.currentTimeMillis()
+        val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
+        lastProgressSavedAt.longValue += seconds * 1000L
+        pdfPositionDirty = false
+        viewModel.savePdfProgress(currentBook.assetId, pdfPage, currentBook.pageCount, seconds)
     }
 
     DisposableEffect(assetId, state.book?.assetId) {
@@ -586,7 +627,22 @@ fun ReaderScreen(
                 val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
                 lastProgressSavedAt.longValue += seconds * 1000L
                 if (book.isPdf) {
-                    viewModel.savePdfProgress(book.assetId, pdfPage, book.pageCount, seconds)
+                    if (pdfPositionDirty) {
+                        pdfPositionDirty = false
+                        viewModel.savePdfProgress(book.assetId, pdfPage, book.pageCount, seconds)
+                    }
+                } else if (epubPositionDirty) {
+                    latestEpubPosition?.let { position ->
+                        epubPositionDirty = false
+                        viewModel.saveEpubProgress(
+                            assetId = book.assetId,
+                            chapterIndex = position.chapterIndex,
+                            chapterProgress = position.chapterProgress,
+                            chapterCount = position.chapterCount,
+                            currentCfi = position.currentCfi,
+                            sessionSeconds = seconds,
+                        )
+                    }
                 }
             }
         }
@@ -678,11 +734,10 @@ fun ReaderScreen(
                             }
                         },
                         onPageChanged = { page ->
-                            pdfPage = page
-                            val now = System.currentTimeMillis()
-                            val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
-                            lastProgressSavedAt.longValue += seconds * 1000L
-                            viewModel.savePdfProgress(book.assetId, page, book.pageCount, seconds)
+                            if (pdfPage != page) {
+                                pdfPage = page
+                                pdfPositionDirty = true
+                            }
                         },
                     )
                 }
@@ -725,21 +780,18 @@ fun ReaderScreen(
                             epubChapterIndex = position.chapterIndex
                             epubPageInChapter = position.pageIndex
                             epubPagesInChapter = position.pageCount
-                            currentEpubCfi = position.currentCfi
+                            if (position.currentCfi.isNotBlank()) {
+                                currentEpubCfi = position.currentCfi
+                            }
                             if (position.visibleSnippet.isNotBlank()) {
                                 currentVisibleSnippet = position.visibleSnippet
                             }
-                            val now = System.currentTimeMillis()
-                            val seconds = ((now - lastProgressSavedAt.longValue) / 1000L).coerceAtLeast(0L)
-                            lastProgressSavedAt.longValue += seconds * 1000L
-                            viewModel.saveEpubProgress(
-                                assetId = book.assetId,
-                                chapterIndex = position.chapterIndex,
-                                chapterProgress = position.chapterProgress,
-                                chapterCount = position.chapterCount,
-                                currentCfi = position.currentCfi,
-                                sessionSeconds = seconds,
-                            )
+                            latestEpubPosition = if (position.currentCfi.isBlank() && currentEpubCfi.isNotBlank()) {
+                                position.copy(currentCfi = currentEpubCfi)
+                            } else {
+                                position
+                            }
+                            epubPositionDirty = true
                         },
                     )
                 }
@@ -1140,16 +1192,36 @@ private fun EpubReader(
     onTextSelected: (ReaderTextSelection) -> Unit,
     onProgress: (EpubPosition) -> Unit,
 ) {
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(book.path, book.assetId) { mutableStateOf<String?>(null) }
+    var chapters by remember(book.path, book.assetId) {
+        mutableStateOf<List<ReaderFileResolver.EpubChapter>?>(null)
+    }
     val context = LocalContext.current
-    val chapters = remember(book.path, book.assetId) {
-        runCatching {
-            ReaderFileResolver.resolveEpubChapters(context, book.path, book.assetId)
-        }.onFailure { error = it.message ?: "Unable to parse EPUB" }.getOrNull().orEmpty()
+
+    LaunchedEffect(book.path, book.assetId) {
+        error = null
+        val resolved = withContext(Dispatchers.IO) {
+            runCatching {
+                ReaderFileResolver.resolveEpubChapters(context, book.path, book.assetId)
+            }
+        }
+        resolved.onSuccess { list ->
+            chapters = list
+            onChaptersLoaded(list.map { it.title })
+        }.onFailure { err ->
+            error = err.message ?: "Unable to parse EPUB"
+            chapters = emptyList()
+        }
     }
 
-    LaunchedEffect(book.assetId, chapters) {
-        onChaptersLoaded(chapters.map { it.title })
+    val loadedChapters = chapters
+    if (loadedChapters == null && error == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.pageBackground),
+        )
+        return
     }
 
     AndroidView(
@@ -1157,7 +1229,7 @@ private fun EpubReader(
         factory = { ctx ->
             val view = EpubReaderView(
                 context = ctx,
-                chapters = chapters,
+                chapters = loadedChapters.orEmpty(),
                 onProgress = onProgress,
                 initialChapter = initialChapter,
                 initialChapterProgress = initialChapterProgress,
@@ -1224,6 +1296,8 @@ open class ReaderPageCurlHost(
     private var panY = 0f
     private var lastAppliedZoomToken = 0
     private var zoomAnimator: ValueAnimator? = null
+    private var snapshotBitmap: Bitmap? = null
+    private var snapshotCanvas: Canvas? = null
 
     // Single-finger gesture tracking
     private var downX = 0f
@@ -1718,11 +1792,54 @@ open class ReaderPageCurlHost(
     fun captureReader(): Bitmap {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        background?.draw(canvas)
-        reader.draw(canvas)
+        val baseScale = 0.75f
+        val maxEdgeScale = 1440f / max(w, h).toFloat().coerceAtLeast(1f)
+        val captureScale = min(baseScale, maxEdgeScale).coerceIn(0.35f, 1f)
+        val targetW = (w * captureScale).roundToInt().coerceAtLeast(1)
+        val targetH = (h * captureScale).roundToInt().coerceAtLeast(1)
+
+        val currentBmp = snapshotBitmap
+        val bitmap = if (currentBmp != null &&
+            !currentBmp.isRecycled &&
+            currentBmp.width == targetW &&
+            currentBmp.height == targetH
+        ) {
+            currentBmp
+        } else {
+            val fresh = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            snapshotBitmap = fresh
+            snapshotCanvas = Canvas(fresh)
+            if (currentBmp != null && currentBmp !== fresh) {
+                synchronized(currentBmp) {
+                    if (!currentBmp.isRecycled) currentBmp.recycle()
+                }
+            }
+            fresh
+        }
+
+        val canvas = snapshotCanvas ?: Canvas(bitmap).also { snapshotCanvas = it }
+        synchronized(bitmap) {
+            val saveCount = canvas.save()
+            canvas.scale(targetW.toFloat() / w.toFloat(), targetH.toFloat() / h.toFloat())
+            background?.draw(canvas)
+            reader.draw(canvas)
+            canvas.restoreToCount(saveCount)
+        }
         return bitmap
+    }
+
+    override fun onDetachedFromWindow() {
+        zoomAnimator?.cancel()
+        zoomAnimator = null
+        val bmp = snapshotBitmap
+        snapshotBitmap = null
+        snapshotCanvas = null
+        super.onDetachedFromWindow()
+        if (bmp != null) {
+            synchronized(bmp) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
     }
 
     private fun normalizeMode(raw: String): String = when (raw) {
@@ -1834,6 +1951,9 @@ private class EpubReaderView(
     private var pendingChapterNavigation: Int? = null
     private var pendingChapterCallback: (() -> Unit)? = null
     private var progressRequestId = 0
+    private var chapterLoadGeneration = 0
+    private val chapterLoadExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val deferredCfiRunnable = Runnable { reportCfiAndSnippetAsync() }
     private var annotationPayload = "[]"
     private var lastAppliedSettings: ReaderTypographySettings? = null
 
@@ -2069,10 +2189,19 @@ private class EpubReaderView(
         }
     }
 
+    override fun onDetachedFromWindow() {
+        removeCallbacks(deferredCfiRunnable)
+        ++progressRequestId
+        ++chapterLoadGeneration
+        chapterLoadExecutor.shutdownNow()
+        super.onDetachedFromWindow()
+    }
+
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
         if (loaded && currentSettings.pageTurnStyle == "Scroll" && abs(t - oldt) > 12) {
-            reportProgress()
+            reportImmediatePosition()
+            scheduleDeferredCfiProbe()
         }
     }
 
@@ -2161,8 +2290,7 @@ private class EpubReaderView(
                      '  column-count: ' + colCount + ' !important;' +
                      '  column-width: ' + colWidth + 'px !important;' +
                      '  column-gap: ' + colGap + 'px !important;' +
-                     '  overflow: visible !important;' +
-                     '  will-change: transform;'),
+                     '  overflow: visible !important;'),
                 '}',
                 'body > div, body > section, body > article, body > main { height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; }',
                 'body * { max-width: 100% !important; box-sizing: border-box; color: inherit; }',
@@ -2200,12 +2328,12 @@ private class EpubReaderView(
               }
 
               window.scrollTo(0, 0);
-              document.body.style.transform = 'translate3d(0px, 0px, 0px)';
+              document.body.style.transform = 'translateX(0px)';
               void document.body.offsetHeight;
 
               function measurePagesNow() {
                 var savedTransform = document.body.style.transform;
-                document.body.style.transform = 'translate3d(0px, 0px, 0px)';
+                document.body.style.transform = 'translateX(0px)';
                 var range = document.createRange();
                 range.selectNodeContents(document.body);
                 var contentRect = range.getBoundingClientRect();
@@ -2215,7 +2343,7 @@ private class EpubReaderView(
                   document.documentElement.scrollWidth || 0,
                   contentRect.right - bodyRect.left
                 );
-                document.body.style.transform = savedTransform || 'translate3d(0px, 0px, 0px)';
+                document.body.style.transform = savedTransform || 'translateX(0px)';
                 var edgeTolerance = Math.max(4, Math.floor(m * 0.4));
                 return Math.max(1, Math.ceil((spanRight - edgeTolerance) / vw));
               }
@@ -2252,9 +2380,11 @@ private class EpubReaderView(
         val clampedPage = page.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
         pageIndex = clampedPage
         if (currentSettings.pageTurnStyle == "Scroll") {
-            reportProgress()
+            reportImmediatePosition()
+            scheduleDeferredCfiProbe()
             return
         }
+        reportImmediatePosition()
         scrollTo(0, 0)
         evaluateJavascript(
             """
@@ -2263,23 +2393,29 @@ private class EpubReaderView(
               var offset = -(${clampedPage} * vw);
               window.__libreCurrentPage = ${clampedPage};
               if (document.body) {
-                document.body.style.transform = 'translate3d(' + offset + 'px, 0px, 0px)';
+                document.body.style.transform = 'translateX(' + offset + 'px)';
               }
               return true;
             })();
             """.trimIndent(),
         ) {
-            reportProgress()
+            invalidate()
+            scheduleDeferredCfiProbe()
         }
     }
 
     private fun loadChapter(index: Int, endOfChapter: Boolean) {
+        removeCallbacks(deferredCfiRunnable)
+        ++progressRequestId
         chapterIndex = index.coerceIn(chapters.indices)
         pageIndex = 0
         requestedEndOfChapter = endOfChapter
         loaded = false
+        val generation = ++chapterLoadGeneration
         val chapterFile = chapters[chapterIndex].file
-        Thread {
+        val initialCss = buildInitialEpubPaginationCss(currentSettings)
+        if (chapterLoadExecutor.isShutdown) return
+        chapterLoadExecutor.execute {
             val rawHtml = runCatching {
                 chapterFile.inputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
             }.getOrElse {
@@ -2287,13 +2423,14 @@ private class EpubReaderView(
             }
             val preparedDocument = prepareEpubChapterHtml(
                 rawHtml = rawHtml,
-                initialCss = buildInitialEpubPaginationCss(currentSettings),
+                initialCss = initialCss,
             )
             post {
+                if (chapterLoadGeneration != generation || !isAttachedToWindow) return@post
                 val baseUrl = chapterFile.parentFile?.toURI()?.toString().orEmpty() + "/"
                 loadDataWithBaseURL(baseUrl, preparedDocument, "text/html", "UTF-8", null)
             }
-        }.start()
+        }
     }
 
     private fun showLoadError(message: String) {
@@ -2312,13 +2449,8 @@ private class EpubReaderView(
         .replace("<", "&lt;")
         .replace(">", "&gt;")
 
-    private fun reportProgress() {
-        if (chapters.isEmpty()) return
-        val requestId = ++progressRequestId
-        val reportedChapterIndex = chapterIndex
-        val reportedPage = pageIndex
-        val reportedCount = pageCount.coerceAtLeast(1)
-        val chapterProgress = if (currentSettings.pageTurnStyle == "Scroll") {
+    private fun currentChapterProgress(reportedPage: Int, reportedCount: Int): Float =
+        if (currentSettings.pageTurnStyle == "Scroll") {
             val maxScroll = (contentHeight * scale - height).coerceAtLeast(1f)
             (scrollY.toFloat() / maxScroll).coerceIn(0f, 1f)
         } else if (reportedPage >= reportedCount - 1) {
@@ -2326,6 +2458,37 @@ private class EpubReaderView(
         } else {
             (reportedPage.toFloat() / (reportedCount - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
         }
+
+    private fun reportImmediatePosition() {
+        if (chapters.isEmpty()) return
+        val reportedChapterIndex = chapterIndex
+        val reportedPage = pageIndex
+        val reportedCount = pageCount.coerceAtLeast(1)
+        onProgress(
+            EpubPosition(
+                chapterIndex = reportedChapterIndex,
+                chapterProgress = currentChapterProgress(reportedPage, reportedCount),
+                chapterCount = chapters.size,
+                currentCfi = "",
+                pageIndex = reportedPage,
+                pageCount = reportedCount,
+                visibleSnippet = "",
+            ),
+        )
+    }
+
+    private fun scheduleDeferredCfiProbe() {
+        removeCallbacks(deferredCfiRunnable)
+        postDelayed(deferredCfiRunnable, 220L)
+    }
+
+    private fun reportCfiAndSnippetAsync() {
+        if (chapters.isEmpty() || !loaded) return
+        val requestId = ++progressRequestId
+        val reportedChapterIndex = chapterIndex
+        val reportedPage = pageIndex
+        val reportedCount = pageCount.coerceAtLeast(1)
+        val chapterProgress = currentChapterProgress(reportedPage, reportedCount)
 
         evaluateJavascript(cfiAndSnippetAtVisibleTextScript()) { encodedJson ->
             if (requestId != progressRequestId) return@evaluateJavascript
@@ -2445,27 +2608,51 @@ private class EpubReaderView(
         return """
             (function() {
               ${cfiPointFunction(spineStep)}
-              var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-              var textNode;
+              var vw = Math.max(120, window.innerWidth || 360);
+              var vh = Math.max(200, window.innerHeight || 640);
+              var m = Math.max(16, window.__libreMarginPx || 24);
               var foundRange = null;
               var snippet = '';
-              while ((textNode = walker.nextNode())) {
-                if (!textNode.nodeValue || !textNode.nodeValue.trim()) continue;
-                var probe = document.createRange();
-                probe.selectNodeContents(textNode);
-                var rects = probe.getClientRects();
-                for (var i = 0; i < rects.length; i++) {
-                  if (rects[i].width > 1 && rects[i].height > 1 &&
-                      rects[i].right > 4 && rects[i].left < window.innerWidth - 4 &&
-                      rects[i].bottom > 20 && rects[i].top < window.innerHeight - 20) {
-                    foundRange = document.createRange();
-                    foundRange.setStart(textNode, 0);
-                    foundRange.collapse(true);
-                    snippet = textNode.nodeValue.replace(/\s+/g, ' ').trim().slice(0, 110);
+              if (document.caretRangeFromPoint) {
+                var pts = [
+                  [m + 20, 56],
+                  [m + 48, 88],
+                  [vw * 0.38, 120],
+                  [vw * 0.50, vh * 0.28]
+                ];
+                for (var p = 0; p < pts.length; p++) {
+                  var r = document.caretRangeFromPoint(pts[p][0], pts[p][1]);
+                  if (r && r.startContainer && r.startContainer.nodeType === Node.TEXT_NODE &&
+                      r.startContainer.nodeValue && r.startContainer.nodeValue.trim()) {
+                    foundRange = r;
+                    snippet = r.startContainer.nodeValue.replace(/\s+/g, ' ').trim().slice(0, 110);
                     break;
                   }
                 }
-                if (foundRange) break;
+              }
+              if (!foundRange) {
+                var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                var textNode;
+                var visited = 0;
+                while (visited < 250 && (textNode = walker.nextNode())) {
+                  visited++;
+                  if (!textNode.nodeValue || !textNode.nodeValue.trim()) continue;
+                  var probe = document.createRange();
+                  probe.selectNodeContents(textNode);
+                  var rects = probe.getClientRects();
+                  for (var i = 0; i < rects.length; i++) {
+                    if (rects[i].width > 1 && rects[i].height > 1 &&
+                        rects[i].right > 4 && rects[i].left < vw - 4 &&
+                        rects[i].bottom > 20 && rects[i].top < vh - 20) {
+                      foundRange = document.createRange();
+                      foundRange.setStart(textNode, 0);
+                      foundRange.collapse(true);
+                      snippet = textNode.nodeValue.replace(/\s+/g, ' ').trim().slice(0, 110);
+                      break;
+                    }
+                  }
+                  if (foundRange) break;
+                }
               }
               var cfi = (foundRange && foundRange.startContainer.nodeType === Node.TEXT_NODE)
                 ? cfiPoint(foundRange.startContainer, foundRange.startOffset)
@@ -2679,9 +2866,11 @@ private fun PdfReader(
     }
 
     LaunchedEffect(book.path, book.assetId) {
-        val resolved = runCatching {
-            ReaderFileResolver.resolve(context, book.path, book.assetId, "source.pdf")
-        }.getOrNull()
+        val resolved = withContext(Dispatchers.IO) {
+            runCatching {
+                ReaderFileResolver.resolve(context, book.path, book.assetId, "source.pdf")
+            }.getOrNull()
+        }
         pageView.open(resolved?.absolutePath ?: book.path, initialPage)
     }
 
@@ -2720,10 +2909,16 @@ private fun PdfReader(
 }
 
 private class PdfPageView(context: Context) : View(context) {
+    private val pdfLock = Any()
+    private val renderExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var descriptor: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
+    @Volatile
+    private var pageCountCached = 0
+    @Volatile
     private var bitmap: Bitmap? = null
     private var pageIndex = 0
+    private var renderGeneration = 0
     private var bgColor: Int = Color.parseColor("#F7F2E7")
     private var borderColor: Int = Color.parseColor("#C9CEBF")
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -2732,9 +2927,21 @@ private class PdfPageView(context: Context) : View(context) {
         strokeWidth = resources.displayMetrics.density
     }
     private val destRect = RectF()
+    private val pageCache = object : LruCache<String, Bitmap>(3) {
+        override fun entryRemoved(
+            evicted: Boolean,
+            key: String,
+            oldValue: Bitmap,
+            newValue: Bitmap?,
+        ) {
+            if (oldValue !== bitmap && oldValue !== newValue && !oldValue.isRecycled) {
+                oldValue.recycle()
+            }
+        }
+    }
 
     val pageIndexValue: Int get() = pageIndex
-    val pageCountValue: Int get() = renderer?.pageCount ?: 0
+    val pageCountValue: Int get() = pageCountCached
     var onPageChanged: (Int) -> Unit = {}
 
     fun setPageBackgroundColor(backgroundArgb: Int, outlineArgb: Int) {
@@ -2747,27 +2954,44 @@ private class PdfPageView(context: Context) : View(context) {
     }
 
     fun open(path: String, page: Int) {
-        close()
-        try {
-            val file = File(path)
-            if (!file.isFile) return
-            descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            renderer = PdfRenderer(descriptor!!)
-            val total = renderer!!.pageCount
-            if (total <= 0) return
-            pageIndex = page.coerceIn(0, total - 1)
-            renderCurrentPage()
-            onPageChanged(pageIndex)
-        } catch (e: Exception) {
-            Log.w("PdfReader", "Unable to open PDF at $path", e)
-            invalidate()
+        val generation = ++renderGeneration
+        val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        if (renderExecutor.isShutdown) return
+        renderExecutor.execute {
+            synchronized(pdfLock) {
+                closePdfLocked()
+                try {
+                    val file = File(path)
+                    if (!file.isFile) return@execute
+                    descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    renderer = PdfRenderer(descriptor!!)
+                    pageCountCached = renderer!!.pageCount
+                    if (pageCountCached <= 0) return@execute
+                    val clampedPage = page.coerceIn(0, pageCountCached - 1)
+                    val rendered = renderPageLocked(clampedPage, wHint, hHint)
+                    post {
+                        if (generation != renderGeneration) return@post
+                        pageIndex = clampedPage
+                        if (rendered != null) {
+                            bitmap = rendered
+                            invalidate()
+                        }
+                        onPageChanged(pageIndex)
+                        prefetchNeighbors(pageIndex, wHint, hHint, generation)
+                    }
+                } catch (e: Exception) {
+                    Log.w("PdfReader", "Unable to open PDF at $path", e)
+                    post { invalidate() }
+                }
+            }
         }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0 && renderer != null) {
-            renderCurrentPage()
+        if (w > 0 && h > 0 && pageCountCached > 0 && (w != oldw || h != oldh)) {
+            requestAsyncPageRender(pageIndex, notifyChange = false)
         }
     }
 
@@ -2799,20 +3023,74 @@ private class PdfPageView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean = true
 
     fun turnTo(next: Int) {
-        val count = renderer?.pageCount ?: return
+        val count = pageCountCached
         if (next !in 0 until count) return
         pageIndex = next
-        renderCurrentPage()
+        val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val cached = synchronized(pdfLock) { pageCache.get(cacheKey(next, wHint, hHint)) }
+        if (cached != null && !cached.isRecycled) {
+            bitmap = cached
+            invalidate()
+            onPageChanged(pageIndex)
+            prefetchNeighbors(next, wHint, hHint, renderGeneration)
+            return
+        }
         onPageChanged(pageIndex)
+        requestAsyncPageRender(next, notifyChange = false)
     }
 
-    private fun renderCurrentPage() {
-        val pdfRenderer = renderer ?: return
-        if (pageIndex !in 0 until pdfRenderer.pageCount) return
-        val page = pdfRenderer.openPage(pageIndex)
-        try {
-            val viewW = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-            val viewH = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+    private fun requestAsyncPageRender(targetPage: Int, notifyChange: Boolean) {
+        val generation = ++renderGeneration
+        val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        if (renderExecutor.isShutdown) return
+        renderExecutor.execute {
+            val rendered = synchronized(pdfLock) {
+                renderPageLocked(targetPage, wHint, hHint)
+            }
+            post {
+                if (generation != renderGeneration || targetPage != pageIndex) return@post
+                if (rendered != null) {
+                    bitmap = rendered
+                    invalidate()
+                }
+                if (notifyChange) onPageChanged(pageIndex)
+                prefetchNeighbors(targetPage, wHint, hHint, generation)
+            }
+        }
+    }
+
+    private fun prefetchNeighbors(centerPage: Int, wHint: Int, hHint: Int, generation: Int) {
+        if (renderExecutor.isShutdown) return
+        val count = pageCountCached
+        val neighbors = listOf(centerPage + 1, centerPage - 1).filter { it in 0 until count }
+        if (neighbors.isEmpty()) return
+        renderExecutor.execute {
+            synchronized(pdfLock) {
+                for (neighbor in neighbors) {
+                    if (generation != renderGeneration || renderer == null) break
+                    val key = cacheKey(neighbor, wHint, hHint)
+                    val existing = pageCache.get(key)
+                    if (existing == null || existing.isRecycled) {
+                        renderPageLocked(neighbor, wHint, hHint)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cacheKey(page: Int, wHint: Int, hHint: Int): String = "$page:${wHint}x$hHint"
+
+    private fun renderPageLocked(targetPage: Int, viewW: Int, viewH: Int): Bitmap? {
+        val pdfRenderer = renderer ?: return null
+        if (targetPage !in 0 until pdfRenderer.pageCount) return null
+        val key = cacheKey(targetPage, viewW, viewH)
+        val cached = pageCache.get(key)
+        if (cached != null && !cached.isRecycled) return cached
+
+        val page = pdfRenderer.openPage(targetPage)
+        return try {
             // Render at crisp display resolution (up to 2400px longest edge for sharp pinch-zoom)
             val baseScale = min(
                 viewW.toFloat() / page.width.coerceAtLeast(1),
@@ -2824,24 +3102,35 @@ private class PdfPageView(context: Context) : View(context) {
             val targetW = (page.width * renderScale).roundToInt().coerceAtLeast(1)
             val targetH = (page.height * renderScale).roundToInt().coerceAtLeast(1)
 
-            val previous = bitmap
             val fresh = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
             fresh.eraseColor(Color.WHITE)
             page.render(fresh, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            bitmap = fresh
-            previous?.recycle()
+            pageCache.put(key, fresh)
+            fresh
         } finally {
             page.close()
         }
-        invalidate()
     }
 
-    fun close() {
-        bitmap?.recycle()
+    private fun closePdfLocked() {
+        val oldBitmap = bitmap
         bitmap = null
+        pageCache.evictAll()
+        if (oldBitmap != null && !oldBitmap.isRecycled) {
+            oldBitmap.recycle()
+        }
+        pageCountCached = 0
         runCatching { renderer?.close() }
         renderer = null
         runCatching { descriptor?.close() }
         descriptor = null
+    }
+
+    fun close() {
+        ++renderGeneration
+        renderExecutor.shutdownNow()
+        synchronized(pdfLock) {
+            closePdfLocked()
+        }
     }
 }
