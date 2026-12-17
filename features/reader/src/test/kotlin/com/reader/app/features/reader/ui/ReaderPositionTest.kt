@@ -147,4 +147,34 @@ class ReaderPositionTest {
         assertTrue(midAxis in 0.1f..0.7f)
         assertTrue("End cylinder crest must clear left edge 0.0", endAxis + radius < 0f)
     }
+
+    @Test
+    fun pageCurlRightmostEdgeStaysAttachedFromInitialLiftThroughExit() {
+        val radius = 0.115f
+        val startCyl = computePageCurlCylinderAxis(0f, radius)
+        assertEquals(1.0f, computePageCurlRightmostEdgeX(startCyl, radius), 0.0001f)
+
+        val earlyCyl = computePageCurlCylinderAxis(0.05f, radius)
+        val earlyEdge = computePageCurlRightmostEdgeX(earlyCyl, radius)
+        assertTrue(
+            "During early lift, cast shadow boundary must stay attached to cut paper edge (< cylX + R)",
+            earlyEdge < earlyCyl + radius,
+        )
+
+        var prevEdge = 1.0f
+        for (i in 1..100) {
+            val p = i / 100f
+            val cyl = computePageCurlCylinderAxis(p, radius)
+            val edge = computePageCurlRightmostEdgeX(cyl, radius)
+            assertTrue("Rightmost edge must decrease monotonically at step $i", edge < prevEdge)
+            assertTrue(
+                "Rightmost edge must transition continuously without jumping at step $i",
+                prevEdge - edge < 0.03f,
+            )
+            prevEdge = edge
+        }
+
+        val endEdge = computePageCurlRightmostEdgeX(computePageCurlCylinderAxis(1f, radius), radius)
+        assertTrue("Both curled paper and attached shadow must exit screen at p=1", endEdge < 0f)
+    }
 }
