@@ -2,13 +2,15 @@ package com.reader.app.data.repository
 
 import com.reader.app.core.dao.BookDao
 import com.reader.app.core.model.BookEntity
+import com.reader.app.data.pdf.PdfTextExtractionScheduler
 import kotlinx.coroutines.flow.Flow
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 class BookRepositoryImpl @Inject constructor(
-    private val bookDao: BookDao
+    private val bookDao: BookDao,
+    private val pdfTextExtractionScheduler: PdfTextExtractionScheduler,
 ) : BookRepository {
 
     override suspend fun insert(book: BookEntity): Long = bookDao.insert(book)
@@ -17,7 +19,10 @@ class BookRepositoryImpl @Inject constructor(
 
     override suspend fun update(book: BookEntity): Int = bookDao.update(book)
 
-    override suspend fun deleteByAssetId(assetId: String): Int = bookDao.deleteByAssetId(assetId)
+    override suspend fun deleteByAssetId(assetId: String): Int {
+        pdfTextExtractionScheduler.cancel(assetId)
+        return bookDao.deleteByAssetId(assetId)
+    }
 
     override suspend fun getById(id: Long): BookEntity? = bookDao.getById(id)
 

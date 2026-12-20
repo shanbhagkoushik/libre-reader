@@ -5,7 +5,10 @@ import com.reader.app.core.database.AppDatabase
 import com.reader.app.core.dao.AnnotationDao
 import com.reader.app.core.dao.BookDao
 import com.reader.app.core.dao.CollectionDao
+import com.reader.app.core.dao.PdfPageDao
 import com.reader.app.core.dao.ReadingProgressDao
+import com.reader.app.data.pdf.PdfBoxTextExtractor
+import com.reader.app.data.pdf.PdfTextExtractor
 import com.reader.app.data.repository.AnnotationRepository
 import com.reader.app.data.repository.AnnotationRepositoryImpl
 import com.reader.app.data.repository.BookRepository
@@ -46,6 +49,14 @@ object DatabaseModule {
     @Provides
     @Singleton
     fun provideReadingProgressDao(database: AppDatabase): ReadingProgressDao = database.readingProgressDao()
+
+    @Provides
+    @Singleton
+    fun providePdfPageDao(database: AppDatabase): PdfPageDao = database.pdfPageDao()
+
+    @Provides
+    @Singleton
+    fun providePdfTextExtractor(impl: PdfBoxTextExtractor): PdfTextExtractor = impl
 
     @Provides
     @Singleton

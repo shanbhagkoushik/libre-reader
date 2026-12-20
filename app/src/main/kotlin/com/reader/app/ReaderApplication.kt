@@ -1,6 +1,7 @@
 package com.reader.app
 
 import android.app.Application
+import com.reader.app.data.pdf.PdfTempFileCleaner
 import com.reader.app.data.repository.ReadingProgressRepository
 import com.reader.app.widget.WidgetScheduler
 import dagger.hilt.android.EntryPointAccessors
@@ -19,6 +20,12 @@ class ReaderApplication : Application() {
             this,
             RepositoryEntryPoint::class.java
         ).readingProgressRepository
+
+        // Clean any leftover PdfBox extraction scratch files from interrupted sessions.
+        Thread({ PdfTempFileCleaner.cleanLeftoverTempFiles(applicationContext) }, "PdfTempCleanup").apply {
+            isDaemon = true
+            start()
+        }
 
         // Schedule periodic widget updates.
         WidgetScheduler.getInstance(this).schedulePeriodicUpdates()

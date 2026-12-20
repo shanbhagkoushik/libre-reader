@@ -87,6 +87,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.reader.app.core.model.BookEntity
 import com.reader.app.core.model.ReadingProgressEntity
+import com.reader.app.data.pdf.PdfTextExtractionScheduler
 import com.reader.app.data.repository.BookRepository
 import com.reader.app.data.repository.ReadingProgressRepository
 import com.reader.app.features.reader.epub.ReaderFileResolver
@@ -319,6 +320,7 @@ internal fun prepareEpubChapterHtml(rawHtml: String, initialCss: String = ""): S
 class ReaderViewModel @Inject constructor(
     private val bookRepository: BookRepository,
     private val progressRepository: ReadingProgressRepository,
+    private val pdfTextExtractionScheduler: PdfTextExtractionScheduler,
 ) : ViewModel() {
     private val _state = MutableStateFlow(ReaderState())
     val state: StateFlow<ReaderState> = _state
@@ -353,6 +355,7 @@ class ReaderViewModel @Inject constructor(
                 progress
             }
             _state.value = ReaderState(book = book, progress = repairedProgress)
+            pdfTextExtractionScheduler.enqueueIfNeeded(book)
             progressRepository.incrementSessionCount(assetId)
         }
     }
