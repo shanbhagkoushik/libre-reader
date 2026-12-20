@@ -73,6 +73,17 @@ object SearchTriggers {
     """
 
     /**
+     * Creates all FTS4 external-content sync triggers for PdfPageEntity <-> PdfPageSearchEntity.
+     * Matches Room's generated triggers for `pdf_pages_fts` (which indexes only `text`).
+     */
+    const val CREATE_PDF_PAGE_FTS_TRIGGERS = """
+        CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_BEFORE_UPDATE BEFORE UPDATE ON `pdf_pages` BEGIN DELETE FROM `pdf_pages_fts` WHERE `docid`=OLD.`rowid`; END;
+        CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_BEFORE_DELETE BEFORE DELETE ON `pdf_pages` BEGIN DELETE FROM `pdf_pages_fts` WHERE `docid`=OLD.`rowid`; END;
+        CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_AFTER_UPDATE AFTER UPDATE ON `pdf_pages` BEGIN INSERT INTO `pdf_pages_fts`(`docid`, `text`) VALUES (NEW.`rowid`, NEW.`text`); END;
+        CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_AFTER_INSERT AFTER INSERT ON `pdf_pages` BEGIN INSERT INTO `pdf_pages_fts`(`docid`, `text`) VALUES (NEW.`rowid`, NEW.`text`); END;
+    """
+
+    /**
      * Drops all FTS triggers (used for migration rollback).
      */
     const val DROP_ALL_FTS_TRIGGERS = """
@@ -82,6 +93,10 @@ object SearchTriggers {
         DROP TRIGGER IF EXISTS annotations_fts_insert;
         DROP TRIGGER IF EXISTS annotations_fts_update;
         DROP TRIGGER IF EXISTS annotations_fts_delete;
+        DROP TRIGGER IF EXISTS room_fts_content_sync_pdf_pages_fts_BEFORE_UPDATE;
+        DROP TRIGGER IF EXISTS room_fts_content_sync_pdf_pages_fts_BEFORE_DELETE;
+        DROP TRIGGER IF EXISTS room_fts_content_sync_pdf_pages_fts_AFTER_UPDATE;
+        DROP TRIGGER IF EXISTS room_fts_content_sync_pdf_pages_fts_AFTER_INSERT;
     """
 
     /**

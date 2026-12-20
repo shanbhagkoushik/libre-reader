@@ -175,13 +175,71 @@ object Migrations {
     }
 
     /**
+     * Migration from version 4 to 5 - Adds per-page PDF text storage, text-only FTS4 virtual table,
+     * FTS sync triggers, and book-level PDF extraction progress tracking columns.
+     */
+    val MIGRATION_4_5 = object : Migration(4, 5) {
+        override fun migrate(database: SupportSQLiteDatabase) {
+            Log.i(TAG, "Migration 4->5: Adding PDF page text storage and FTS4 index")
+
+            database.execSQL(
+                "ALTER TABLE `books` ADD COLUMN `text_extraction_status` INTEGER NOT NULL DEFAULT 0",
+            )
+            database.execSQL(
+                "ALTER TABLE `books` ADD COLUMN `extracted_page_count` INTEGER NOT NULL DEFAULT 0",
+            )
+
+            database.execSQL(
+                "CREATE TABLE IF NOT EXISTS `pdf_pages` (" +
+                    "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                    "`asset_id` TEXT NOT NULL, " +
+                    "`page_index` INTEGER NOT NULL, " +
+                    "`text` TEXT NOT NULL, " +
+                    "FOREIGN KEY(`asset_id`) REFERENCES `books`(`asset_id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+            )
+            database.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS `index_pdf_pages_asset_id_page_index` " +
+                    "ON `pdf_pages` (`asset_id`, `page_index`)",
+            )
+            database.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_pdf_pages_asset_id` ON `pdf_pages` (`asset_id`)",
+            )
+
+            database.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS `pdf_pages_fts` USING FTS4(" +
+                    "`text` TEXT NOT NULL, tokenize=porter unicode61, content=`pdf_pages`)",
+            )
+
+            database.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_BEFORE_UPDATE " +
+                    "BEFORE UPDATE ON `pdf_pages` BEGIN DELETE FROM `pdf_pages_fts` WHERE `docid`=OLD.`rowid`; END",
+            )
+            database.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_BEFORE_DELETE " +
+                    "BEFORE DELETE ON `pdf_pages` BEGIN DELETE FROM `pdf_pages_fts` WHERE `docid`=OLD.`rowid`; END",
+            )
+            database.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_AFTER_UPDATE " +
+                    "AFTER UPDATE ON `pdf_pages` BEGIN INSERT INTO `pdf_pages_fts`(`docid`, `text`) " +
+                    "VALUES (NEW.`rowid`, NEW.`text`); END",
+            )
+            database.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_pdf_pages_fts_AFTER_INSERT " +
+                    "AFTER INSERT ON `pdf_pages` BEGIN INSERT INTO `pdf_pages_fts`(`docid`, `text`) " +
+                    "VALUES (NEW.`rowid`, NEW.`text`); END",
+            )
+        }
+    }
+
+    /**
      * All migrations in order.
      * Add new migrations to this list.
      */
     val ALL_MIGRATIONS = listOf(
         MIGRATION_1_2,
         MIGRATION_2_3,
-        MIGRATION_3_4
+        MIGRATION_3_4,
+        MIGRATION_4_5,
     )
 
     /**

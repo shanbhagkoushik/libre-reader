@@ -11,6 +11,7 @@ import net.sqlcipher.database.SupportOpenHelperFactory
 import com.reader.app.core.dao.AnnotationDao
 import com.reader.app.core.dao.BookDao
 import com.reader.app.core.dao.CollectionDao
+import com.reader.app.core.dao.PdfPageDao
 import com.reader.app.core.dao.ReadingProgressDao
 import com.reader.app.core.dao.SearchDao
 import com.reader.app.core.model.AnnotationEntity
@@ -19,6 +20,8 @@ import com.reader.app.core.model.BookEntity
 import com.reader.app.core.model.BookSearchEntity
 import com.reader.app.core.model.CollectionEntity
 import com.reader.app.core.model.CollectionMemberEntity
+import com.reader.app.core.model.PdfPageEntity
+import com.reader.app.core.model.PdfPageSearchEntity
 import com.reader.app.core.model.ReadingProgressEntity
 import com.reader.app.core.util.Converters
 
@@ -30,9 +33,11 @@ import com.reader.app.core.util.Converters
         CollectionMemberEntity::class,
         AnnotationEntity::class,
         AnnotationSearchEntity::class,
-        ReadingProgressEntity::class
+        ReadingProgressEntity::class,
+        PdfPageEntity::class,
+        PdfPageSearchEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 @TypeConverters(Converters::class)
@@ -43,6 +48,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun annotationDao(): AnnotationDao
     abstract fun readingProgressDao(): ReadingProgressDao
     abstract fun searchDao(): SearchDao
+    abstract fun pdfPageDao(): PdfPageDao
 
     companion object {
         @Volatile
