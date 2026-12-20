@@ -146,7 +146,19 @@ data class BookEntity(
      * Serialized narrator names blob from ZNARRATORNAMES
      */
     @ColumnInfo(name = "narrator_names_blob")
-    val narratorNamesBlob: ByteArray = byteArrayOf()
+    val narratorNamesBlob: ByteArray = byteArrayOf(),
+
+    /**
+     * PDF text extraction state (see [PdfExtractionState]).
+     */
+    @ColumnInfo(name = "text_extraction_status", defaultValue = "0")
+    val textExtractionStatus: Int = PdfExtractionState.NOT_STARTED,
+
+    /**
+     * Number of PDF pages processed and persisted into `pdf_pages`.
+     */
+    @ColumnInfo(name = "extracted_page_count", defaultValue = "0")
+    val extractedPageCount: Int = 0,
 ) {
     companion object {
         const val CONTENT_TYPE_EBOOK = 0

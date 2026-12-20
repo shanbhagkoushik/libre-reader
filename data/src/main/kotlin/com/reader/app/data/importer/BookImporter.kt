@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import com.reader.app.core.model.BookEntity
 import com.reader.app.core.model.ReadingProgressEntity
+import com.reader.app.data.pdf.PdfTextExtractionScheduler
 import com.reader.app.data.repository.BookRepository
 import com.reader.app.data.repository.ReadingProgressRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -45,6 +46,7 @@ class BookImporter @Inject constructor(
     @ApplicationContext private val context: Context,
     private val bookRepository: BookRepository,
     private val readingProgressRepository: ReadingProgressRepository,
+    private val pdfTextExtractionScheduler: PdfTextExtractionScheduler,
 ) {
 
     sealed interface ImportResult {
@@ -187,6 +189,7 @@ class BookImporter @Inject constructor(
             totalChapters = 0,
             totalPages = pageCount,
         )
+        pdfTextExtractionScheduler.enqueue(assetId)
         Log.i(TAG, "Imported PDF $assetId ($pageCount pages)")
         return ImportResult.Success(assetId, title, BookEntity.CONTENT_TYPE_PDF)
     }

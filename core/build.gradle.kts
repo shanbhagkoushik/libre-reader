@@ -21,9 +21,25 @@ android {
         freeCompilerArgs += listOf("-Xopt-in=kotlin.RequiresOptIn")
     }
     // No compose needed
+    sourceSets {
+        getByName("test").assets.srcDirs("$projectDir/schemas")
+    }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
     packagingOptions {
         resources.excludes += "META-INF/*"
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+tasks.matching { it.name.contains("UnitTestAssets") }.configureEach {
+    dependsOn("kspDebugKotlin")
 }
 
 dependencies {
@@ -60,6 +76,11 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.mockk)
     testImplementation(libs.turbine)
+    testImplementation(libs.room.testing)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.androidx.test.runner)
+    testImplementation(libs.coroutines.test)
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.ext)
     androidTestImplementation(libs.androidx.test.espresso.core)

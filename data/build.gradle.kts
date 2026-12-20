@@ -12,6 +12,7 @@ android {
     defaultConfig {
         minSdk = rootProject.ext.get("minSdk") as Int
         targetSdk = rootProject.ext.get("targetSdk") as Int
+        consumerProguardFiles("consumer-proguard-rules.pro")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -34,6 +35,9 @@ dependencies {
 
     // WorkManager
     implementation(libs.workmanager.runtime)
+
+    // PDF Text Extraction
+    implementation(libs.pdfbox.android)
 
     // Hilt
     implementation(libs.hilt.android)

@@ -108,6 +108,18 @@ interface BookDao {
     @Query("UPDATE books SET rating = :rating, modification_date = :timestamp WHERE asset_id = :assetId")
     suspend fun updateRating(assetId: String, rating: Int, timestamp: Long): Int
 
+    @Query(
+        "UPDATE books SET text_extraction_status = :status, " +
+            "extracted_page_count = :extractedPageCount, " +
+            "modification_date = :timestamp WHERE asset_id = :assetId",
+    )
+    suspend fun updateTextExtractionState(
+        assetId: String,
+        status: Int,
+        extractedPageCount: Int,
+        timestamp: Long,
+    ): Int
+
     @Query("SELECT * FROM books ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomBooks(limit: Int): List<BookEntity>
 }
