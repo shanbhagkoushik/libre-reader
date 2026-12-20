@@ -86,26 +86,15 @@ fun LibreLogo(
 ) {
     val outerSize = if (compact) 48.dp else 96.dp
     val cornerRadius = if (compact) 10.dp else 20.dp
-    val innerSize = if (compact) 32.dp else 64.dp
-    val drawableRes = when {
-        palette.isDark -> R.drawable.ic_libre_logo_open_book_dark
-        compact -> R.drawable.ic_libre_logo_open_book_small_light
-        else -> R.drawable.ic_libre_logo_open_book_light
-    }
 
-    Box(
+    Image(
+        painter = painterResource(R.drawable.ic_libre_app_logo),
+        contentDescription = "Libre Reader",
+        contentScale = ContentScale.Fit,
         modifier = modifier
             .size(outerSize)
-            .clip(RoundedCornerShape(cornerRadius))
-            .background(palette.container),
-        contentAlignment = Alignment.Center,
-    ) {
-        Image(
-            painter = painterResource(drawableRes),
-            contentDescription = "Libre Reader",
-            modifier = Modifier.size(innerSize),
-        )
-    }
+            .clip(RoundedCornerShape(cornerRadius)),
+    )
 }
 
 /**

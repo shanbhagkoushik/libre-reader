@@ -13,8 +13,8 @@ android {
         applicationId = "com.reader.app"
         minSdk = rootProject.ext.get("minSdk") as Int
         targetSdk = rootProject.ext.get("targetSdk") as Int
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 5
+        versionName = "0.5 Alpha"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
