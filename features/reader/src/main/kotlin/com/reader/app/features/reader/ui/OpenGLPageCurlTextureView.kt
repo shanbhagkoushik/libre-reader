@@ -135,6 +135,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var cylLoc = -1
     private var paperLoc = -1
     private var aspectLoc = -1
+    private var pixelLoc = -1
     private var touchYLoc = -1
 
     private val quadBuffer: FloatBuffer = ByteBuffer
@@ -608,6 +609,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             cylLoc = GLES20.glGetUniformLocation(shaderProgram, "uCylinderX")
             paperLoc = GLES20.glGetUniformLocation(shaderProgram, "uPaperColor")
             aspectLoc = GLES20.glGetUniformLocation(shaderProgram, "uAspect")
+            pixelLoc = GLES20.glGetUniformLocation(shaderProgram, "uPixelX")
             touchYLoc = GLES20.glGetUniformLocation(shaderProgram, "uTouchY")
 
             val texIds = IntArray(1)
@@ -706,6 +708,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         GLES20.glUniform1f(progLoc, p)
         GLES20.glUniform1f(dirLoc, renderDirection)
         GLES20.glUniform1f(cylLoc, cylAxis)
+        GLES20.glUniform1f(pixelLoc, 1f / surfaceWidth.coerceAtLeast(1))
         GLES20.glUniform3f(paperLoc, paperColorR, paperColorG, paperColorB)
         if (aspectLoc >= 0) {
             GLES20.glUniform1f(aspectLoc, aspect)
@@ -842,6 +845,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             uniform float uCylinderX;
             uniform vec3 uPaperColor;
             uniform float uAspect;
+            uniform float uPixelX;
             uniform float uTouchY;
             varying vec2 vUv;
 
@@ -855,17 +859,17 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 return vec2(realX, clamp(y, 0.0, 1.0));
             }
 
-            vec4 castShadowColor(float distFromEdge, float paperRightEdgeX, float cylX) {
-                float lift = smoothstep(0.0, 0.10, 1.0 - cylX);
-                float onScreen = smoothstep(-0.04, 0.06, paperRightEdgeX);
-                float d = max(distFromEdge, 0.0);
-                float umbra = 0.30 * exp(-d * 46.0);
-                float penumbra = 0.14 * exp(-d * 13.0);
-                float alpha = clamp((umbra + penumbra) * lift * onScreen, 0.0, 0.44);
+            vec4 castShadowColor(float distFromEdge, float strength) {
+                float px = max(distFromEdge, 0.0) / uPixelX;
+                float alpha = (0.30 * exp(-px / 23.5) + 0.14 * exp(-px / 83.0)) * strength;
                 return vec4(SHADOW_RGB * alpha, alpha);
             }
 
             void main() {
+                if (uProgress <= 0.0) {
+                    gl_FragColor = vec4(texture2D(uTexture, vUv).rgb, 1.0);
+                    return;
+                }
                 float lx = (uDirection > 0.0) ? vUv.x : (1.0 - vUv.x);
                 // Organic diagonal paper taper driven by vertical touch/drag origin
                 float dragBias = clamp((uTouchY - 0.5) * 2.2, -1.0, 1.0);
@@ -881,9 +885,23 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     ? 1.0
                     : ((fed < halfPiArc) ? (cylX + R * sin(fed / R)) : (cylX + R));
 
-                // 1) Uncovered next-page region behind the curled paper edge (shadow attached flush to paperRightEdgeX)
+                // Project the same sheet onto both receivers. Until it folds back
+                // the free edge IS the silhouette and there is no contact shadow.
+                float angle = min(fed / R, PI);
+                float freeEdge = fed <= halfPiArc ? paperRightEdgeX :
+                    (fed < PI * R ? cylX + R * sin(angle) : cylX - (fed - PI * R));
+                float aa = 2.0 * uPixelX;
+                // sin(angle/2) is proportional to the square root of lift height.
+                float lift = 1.0 - exp(-5.0 * sin(0.5 * angle));
+                float strength = lift * smoothstep(-0.045, 0.045, paperRightEdgeX);
+                vec4 shadow = castShadowColor(lx - paperRightEdgeX, strength);
+                float coverage = 1.0 - lift * smoothstep(paperRightEdgeX - aa, paperRightEdgeX, lx);
+                float contactPx = max(freeEdge - lx, 0.0) / uPixelX;
+                float contact = strength * smoothstep(0.0, aa, paperRightEdgeX - freeEdge)
+                    * (0.22 * exp(-contactPx / 26.0) + 0.06 * exp(-contactPx / 98.0));
+
                 if (lx > paperRightEdgeX) {
-                    gl_FragColor = castShadowColor(lx - paperRightEdgeX, paperRightEdgeX, cylX);
+                    gl_FragColor = shadow;
                     return;
                 }
 
@@ -891,7 +909,6 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 if (lx > cylX) {
                     float sinTheta = clamp((lx - cylX) / R, 0.0, 1.0);
                     float theta = asin(sinTheta);
-                    float edgeAA = 1.0 - smoothstep(paperRightEdgeX - 0.0035, paperRightEdgeX, lx);
 
                     // Upper-half backside wrapping over cylinder crest
                     float sUpper = cylX + R * (PI - theta);
@@ -901,8 +918,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                         float diffuse = 0.72 + 0.28 * sin(theta);
                         float spec = 0.11 * pow(sin(theta * 0.85), 5.0);
                         vec3 lit = clamp(paperBack * diffuse + vec3(spec), 0.0, 1.0);
-                        vec4 shadow = castShadowColor(0.0, paperRightEdgeX, cylX);
-                        gl_FragColor = mix(shadow, vec4(lit, 1.0), edgeAA);
+                        gl_FragColor = mix(shadow, vec4(lit, 1.0), coverage);
                         return;
                     }
 
@@ -913,12 +929,11 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                         float shade = 0.84 + 0.16 * cos(theta);
                         float graze = 0.04 * pow(sinTheta, 3.0);
                         vec3 lit = clamp(tex * shade + vec3(graze), 0.0, 1.0);
-                        vec4 shadow = castShadowColor(0.0, paperRightEdgeX, cylX);
-                        gl_FragColor = mix(shadow, vec4(lit, 1.0), edgeAA);
+                        gl_FragColor = mix(shadow, vec4(lit * (1.0 - contact), 1.0), coverage);
                         return;
                     }
 
-                    gl_FragColor = castShadowColor(0.0, paperRightEdgeX, cylX);
+                    gl_FragColor = shadow;
                     return;
                 }
 
@@ -933,24 +948,16 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     float shade = 0.90 + 0.10 * exp(-foldDist * 8.5);
                     float paperRim = 0.09 * (1.0 - smoothstep(0.0, 0.008, edgeDist));
                     vec3 lit = clamp(paperBack * shade + vec3(paperRim), 0.0, 1.0);
-                    vec3 frontUnder = texture2D(uTexture, mapUv(lx, vUv.y)).rgb * 0.78;
-                    float flapAA = smoothstep(0.0, 0.0035, edgeDist);
+                    vec3 frontUnder = texture2D(uTexture, mapUv(lx, vUv.y)).rgb * (1.0 - contact);
+                    float flapAA = smoothstep(0.0, aa, edgeDist);
                     gl_FragColor = vec4(mix(frontUnder, lit, flapAA), 1.0);
                     return;
                 }
 
                 // Otherwise flat uncurled front sheet (with attached contact shadow under flap trailing edge)
                 vec3 front = texture2D(uTexture, mapUv(lx, vUv.y)).rgb;
-                float flapTrailingX = 2.0 * cylX + PI * R - 1.0;
-                float lift = smoothstep(0.0, 0.08, 1.0 - cylX);
-                float ao = 1.0;
-                if (lx < flapTrailingX) {
-                    float d = flapTrailingX - lx;
-                    float flapUmbra = 0.22 * exp(-d * 42.0) + 0.06 * exp(-d * 11.0);
-                    ao = 1.0 - flapUmbra * lift;
-                }
-                float preCrease = 1.0 - 0.07 * exp(-max(cylX - lx, 0.0) * 18.0) * lift;
-                gl_FragColor = vec4(front * ao * preCrease, 1.0);
+                float preCrease = 1.0 - 0.07 * exp(-(cylX - lx) / (60.0 * uPixelX)) * lift;
+                gl_FragColor = vec4(front * (1.0 - contact) * preCrease, 1.0);
             }
         """.trimIndent()
     }
