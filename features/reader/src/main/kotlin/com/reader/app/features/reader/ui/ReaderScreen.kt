@@ -1373,10 +1373,8 @@ open class ReaderPageCurlHost(
     private var isHorizontalSwipe = false
     private var isSlideDragging = false
     private var isInteractiveCurlDragging = false
-    private var isCaptureInFlight = false
-    private var pendingInteractiveSettle: Boolean? = null
-    private var queuedTurnDelta = 0
-    private var activeCurlDelta = 0
+    private var turn: CurlTurn? = null
+    private val isCaptureInFlight get() = turn?.phase == CurlTurn.Phase.CAPTURING
     private var lastInteractiveProgress = 0f
     private var currentTouchYFraction = 0.58f
     private var activeSlideDelta = 0
@@ -1492,7 +1490,7 @@ open class ReaderPageCurlHost(
         if (isCaptureInFlight && !isInteractiveCurlDragging) {
             return true
         }
-        if (curlView.isCurling && !isInteractiveCurlDragging) {
+        if (turn != null && !isInteractiveCurlDragging) {
             if (zoomScale <= 1.04f && turnMode != "Scroll") {
                 val w = width.coerceAtLeast(1).toFloat()
                 when (event.actionMasked) {
@@ -1505,13 +1503,12 @@ open class ReaderPageCurlHost(
                         val elapsed = SystemClock.uptimeMillis() - downTimeMs
                         if (abs(event.x - downX) < touchSlop &&
                             abs(event.y - downY) < touchSlop &&
-                            elapsed < ViewConfiguration.getLongPressTimeout() &&
-                            curlView.currentProgress >= 0.65f
+                            elapsed < ViewConfiguration.getLongPressTimeout()
                         ) {
                             currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
                             when {
-                                event.x < w * 0.30f && canTurn(-1) -> queuedTurnDelta = -1
-                                event.x > w * 0.70f && canTurn(1) -> queuedTurnDelta = 1
+                                event.x < w * 0.30f && canTurn(-1) -> turn?.queueNext(-1, curlView.currentProgress)
+                                event.x > w * 0.70f && canTurn(1) -> turn?.queueNext(1, curlView.currentProgress)
                             }
                         }
                     }
@@ -1537,8 +1534,6 @@ open class ReaderPageCurlHost(
                 isHorizontalSwipe = false
                 isSlideDragging = false
                 isInteractiveCurlDragging = false
-                pendingInteractiveSettle = null
-                activeCurlDelta = 0
                 lastInteractiveProgress = 0f
                 activeSlideDelta = 0
                 lastSlideDx = 0f
@@ -1553,17 +1548,7 @@ open class ReaderPageCurlHost(
                 }
                 if (isInteractiveCurlDragging) {
                     isInteractiveCurlDragging = false
-                    if (isCaptureInFlight) {
-                        pendingInteractiveSettle = false
-                        activeCurlDelta = 0
-                    } else {
-                        val restoreDelta = activeCurlDelta
-                        activeCurlDelta = 0
-                        curlView.settleInteractiveCurl(completeTurn = false) {
-                            if (restoreDelta != 0) onTurnImmediate(-restoreDelta)
-                            drainQueuedTurn()
-                        }
-                    }
+                    releaseCurl(false)
                 }
                 if (isSlideDragging) {
                     isSlideDragging = false
@@ -1609,12 +1594,12 @@ open class ReaderPageCurlHost(
 
                     if (isInteractiveCurlDragging) {
                         val w = width.coerceAtLeast(1).toFloat()
-                        val signedDrag = if (activeCurlDelta > 0) (downX - event.x) else (event.x - downX)
+                        val signedDrag = if (turn?.delta == 1) (downX - event.x) else (event.x - downX)
                         val effectiveDrag = (signedDrag - touchSlop).coerceAtLeast(0f)
                         val p = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
                         lastInteractiveProgress = p
                         currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
-                        if (!isCaptureInFlight) {
+                        if (turn?.phase == CurlTurn.Phase.DRAGGING) {
                             curlView.updateCurlProgress(p, currentTouchYFraction)
                         }
                         return true
@@ -1643,50 +1628,11 @@ open class ReaderPageCurlHost(
                             "Flip" -> {
                                 cancelChildTouch(event)
                                 isInteractiveCurlDragging = true
-                                activeCurlDelta = delta
-                                pendingInteractiveSettle = null
                                 val w = width.coerceAtLeast(1).toFloat()
                                 val effectiveDrag = (abs(totalDx) - touchSlop).coerceAtLeast(0f)
-                                val p = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
-                                lastInteractiveProgress = p
+                                lastInteractiveProgress = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
                                 currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
-                                isCaptureInFlight = true
-                                captureReaderAsync { snapshot ->
-                                    isCaptureInFlight = false
-                                    val settledDecision = pendingInteractiveSettle
-                                    pendingInteractiveSettle = null
-                                    if (!isAttachedToWindow) return@captureReaderAsync
-                                    when (settledDecision) {
-                                        true -> {
-                                            activeCurlDelta = 0
-                                            curlView.performAnimatedCurl(
-                                                snapshot = snapshot,
-                                                forward = delta > 0,
-                                                touchYFraction = currentTouchYFraction,
-                                                onReadyToAdvanceUnderneath = {
-                                                    onTurnImmediate(delta)
-                                                },
-                                                onFinished = {
-                                                    drainQueuedTurn()
-                                                },
-                                            )
-                                        }
-                                        false -> {
-                                            activeCurlDelta = 0
-                                        }
-                                        null -> {
-                                            curlView.beginInteractiveCurl(
-                                                snapshot = snapshot,
-                                                forward = delta > 0,
-                                                initialProgress = lastInteractiveProgress,
-                                                touchYFraction = currentTouchYFraction,
-                                                onReadyToAdvanceUnderneath = {
-                                                    onTurnImmediate(delta)
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
+                                startCurl(delta, interactive = true)
                                 return true
                             }
                             "Slide" -> {
@@ -1726,22 +1672,11 @@ open class ReaderPageCurlHost(
 
                 if (isInteractiveCurlDragging) {
                     isInteractiveCurlDragging = false
-                    val delta = activeCurlDelta
                     val flickSpeedPxPerSec = abs(dx) * 1000f / elapsed.toFloat()
                     val shouldComplete = !canceled &&
                         (lastInteractiveProgress >= 0.14f || (lastInteractiveProgress >= 0.03f && flickSpeedPxPerSec > 380f))
                     currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
-                    if (isCaptureInFlight) {
-                        pendingInteractiveSettle = shouldComplete
-                        return true
-                    }
-                    activeCurlDelta = 0
-                    curlView.settleInteractiveCurl(completeTurn = shouldComplete) { completed ->
-                        if (!completed && delta != 0) {
-                            onTurnImmediate(-delta)
-                        }
-                        drainQueuedTurn()
-                    }
+                    releaseCurl(shouldComplete)
                     return true
                 }
 
@@ -1831,49 +1766,105 @@ open class ReaderPageCurlHost(
         return super.dispatchTouchEvent(event)
     }
 
-    private fun drainQueuedTurn() {
-        val nextDelta = queuedTurnDelta
-        if (nextDelta != 0) {
-            queuedTurnDelta = 0
-            if (canTurn(nextDelta)) {
-                postOnAnimation {
-                    if (isAttachedToWindow && !curlView.isCurling && !isCaptureInFlight) {
-                        triggerAnimatedTurn(nextDelta)
+    private fun startCurl(delta: Int, interactive: Boolean) {
+        val current = CurlTurn(delta, interactive)
+        turn = current
+        captureReaderAsync { snapshot ->
+            if (turn !== current || !isAttachedToWindow) return@captureReaderAsync
+            if (!canTurn(delta)) finishCurl() else dispatchCurl(current, current.captured(), snapshot)
+        }
+    }
+
+    private fun releaseCurl(complete: Boolean) {
+        val current = turn ?: return
+        dispatchCurl(current, current.release(complete))
+    }
+
+    private fun dispatchCurl(current: CurlTurn, action: CurlTurn.Action, snapshot: Bitmap? = null) {
+        if (turn !== current || !isAttachedToWindow) return
+        when (action) {
+            CurlTurn.Action.NONE -> Unit
+            CurlTurn.Action.SHOW -> curlView.showSnapshot(
+                checkNotNull(snapshot), current.delta > 0, currentTouchYFraction,
+                presented = {
+                    afterPresentation(current) { dispatchCurl(current, current.firstFramePresented()) }
+                },
+                unavailable = { dispatchCurl(current, current.unavailable()) },
+            )
+            CurlTurn.Action.ADVANCE, CurlTurn.Action.RESTORE -> {
+                val restoring = action == CurlTurn.Action.RESTORE
+                val ready = {
+                    afterPresentation(current) {
+                        dispatchCurl(current, if (restoring) current.restored() else current.destinationPresented())
                     }
                 }
+                if (reader is EpubReaderView) reader.onCurlPageApplied = ready
+                onTurnImmediate(if (restoring) -current.delta else current.delta)
+                if (reader !is EpubReaderView) ready()
             }
+            CurlTurn.Action.DRAG -> curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction)
+            CurlTurn.Action.COMPLETE, CurlTurn.Action.CANCEL -> {
+                curlView.settleInteractiveCurl(action == CurlTurn.Action.COMPLETE, current.playFullAnimation) {
+                    dispatchCurl(current, current.settled())
+                }
+            }
+            CurlTurn.Action.CLEAR -> curlView.clearOverlay {
+                afterPresentation(current) { dispatchCurl(current, current.cleared()) }
+            }
+            CurlTurn.Action.DIRECT -> {
+                onTurnImmediate(current.delta)
+                finishCurl()
+            }
+            CurlTurn.Action.FINISH -> finishCurl()
         }
+    }
+
+    private fun finishCurl() {
+        val next = turn?.takeNext()
+        turn = null
+        if (reader is EpubReaderView) reader.onCurlPageApplied = null
+        isInteractiveCurlDragging = false
+        if (next != null) postOnAnimation {
+            if (isAttachedToWindow && turn == null) triggerAnimatedTurn(next)
+        }
+    }
+
+    // A GL swap only submits a buffer. Wait for the containing window's draw too.
+    private fun afterPresentation(current: CurlTurn, done: () -> Unit) {
+        if (turn !== current || !isAttachedToWindow) return
+        val expected = current.phase
+        val committed = Runnable {
+            if (turn === current && current.phase == expected && isAttachedToWindow) done()
+        }
+        viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val active = turn === current && current.phase == expected
+                if (active && (expected == CurlTurn.Phase.DESTINATION || expected == CurlTurn.Phase.RESTORING) &&
+                    reader is PdfPageView && !reader.hasCurrentBitmap()
+                ) return true // Rendering invalidates the view when the bitmap is installed.
+                viewTreeObserver.removeOnPreDrawListener(this)
+                if (active) {
+                    if (Build.VERSION.SDK_INT >= 29 && isHardwareAccelerated) {
+                        viewTreeObserver.registerFrameCommitCallback { post(committed) }
+                    } else {
+                        postOnAnimation(committed)
+                    }
+                }
+                return true
+            }
+        })
+        postInvalidateOnAnimation()
     }
 
     private fun triggerAnimatedTurn(delta: Int) {
         if (isCaptureInFlight) return
-        if (curlView.isCurling) {
-            if (curlView.currentProgress >= 0.65f && canTurn(delta)) {
-                queuedTurnDelta = delta
-            }
+        if (turn != null) {
+            if (canTurn(delta)) turn?.queueNext(delta, curlView.currentProgress)
             return
         }
         if (!canTurn(delta)) return
         when (turnMode) {
-            "Flip" -> {
-                isCaptureInFlight = true
-                val touchY = currentTouchYFraction
-                captureReaderAsync { snapshot ->
-                    isCaptureInFlight = false
-                    if (!isAttachedToWindow || !canTurn(delta)) return@captureReaderAsync
-                    curlView.performAnimatedCurl(
-                        snapshot = snapshot,
-                        forward = delta > 0,
-                        touchYFraction = touchY,
-                        onReadyToAdvanceUnderneath = {
-                            onTurnImmediate(delta)
-                        },
-                        onFinished = {
-                            drainQueuedTurn()
-                        },
-                    )
-                }
-            }
+            "Flip" -> startCurl(delta, interactive = false)
             "Slide" -> {
                 val offset = if (delta > 0) -width * 0.22f else width * 0.22f
                 reader.animate()
@@ -2056,9 +2047,9 @@ open class ReaderPageCurlHost(
 
     override fun onDetachedFromWindow() {
         mainHandler.removeCallbacksAndMessages(null)
-        isCaptureInFlight = false
-        pendingInteractiveSettle = null
-        queuedTurnDelta = 0
+        turn = null
+        if (reader is EpubReaderView) reader.onCurlPageApplied = null
+        isInteractiveCurlDragging = false
         zoomAnimator?.cancel()
         zoomAnimator = null
         val bmp = snapshotBitmap
@@ -2616,16 +2607,23 @@ private class EpubReaderView(
         }
     }
 
+    var onCurlPageApplied: (() -> Unit)? = null
+
     private fun goToCssPage(page: Int) {
         val clampedPage = page.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
         pageIndex = clampedPage
         if (currentSettings.pageTurnStyle == "Scroll") {
             reportImmediatePosition()
             scheduleDeferredCfiProbe()
+            val applied = onCurlPageApplied
+            onCurlPageApplied = null
+            applied?.invoke()
             return
         }
         reportImmediatePosition()
         scrollTo(0, 0)
+        val applied = onCurlPageApplied
+        onCurlPageApplied = null
         evaluateJavascript(
             """
             (function() {
@@ -2641,6 +2639,11 @@ private class EpubReaderView(
         ) {
             invalidate()
             scheduleDeferredCfiProbe()
+            if (applied != null) {
+                postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) = applied()
+                })
+            }
         }
     }
 
@@ -3183,6 +3186,10 @@ private class PdfPageView(context: Context) : View(context) {
     }
 
     val pageIndexValue: Int get() = pageIndex
+    fun hasCurrentBitmap(): Boolean {
+        val displayed = bitmap ?: return false
+        return !displayed.isRecycled && pageCache.get(cacheKey(pageIndex, width, height)) === displayed
+    }
     val pageCountValue: Int get() = pageCountCached
     var onPageChanged: (Int) -> Unit = {}
 

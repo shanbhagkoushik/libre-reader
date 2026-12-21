@@ -243,7 +243,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 if (rawT >= 1f) {
                     val completion = animOnComplete
                     animOnComplete = null
-                    clearGlBufferOnGlThread()
+                    renderMode = CurlRenderMode.IDLE
+                    // Keep the source opaque until the original page is restored.
+                    if (animTargetProgress == 0f) drawGlFrame()
                     completion?.invoke()
                 } else {
                     drawGlFrame()
@@ -253,81 +255,65 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         }
     }
 
-    /**
-     * Starts an interactive finger-dragged curl. Uploads [snapshot] to GLES20 texture once,
-     * swaps the initial opaque `progress = 0f` frame onto screen, and then invokes
-     * [onReadyToAdvanceUnderneath] on the UI thread so the underlying reader advances cleanly
-     * behind the opaque snapshot with zero flicker.
-     */
-    fun beginInteractiveCurl(
+    @Volatile private var textureUpdated: (() -> Unit)? = null
+    private var onSurfaceLost: (() -> Unit)? = null
+
+    fun showSnapshot(
         snapshot: Bitmap,
         forward: Boolean,
-        initialProgress: Float = 0.005f,
-        touchYFraction: Float = 0.58f,
-        recycleSnapshotAfterUpload: Boolean = false,
-        onReadyToAdvanceUnderneath: () -> Unit,
+        touchY: Float,
+        presented: () -> Unit,
+        unavailable: () -> Unit,
     ) {
         cancelPendingGlAction()
         val gen = ++curlGeneration
-
-        val startCurl: (Handler) -> Unit = { handler ->
-            isCurling = true
-            renderDirection = if (forward) 1f else -1f
-            renderTouchY = touchYFraction.coerceIn(0.15f, 0.85f)
-            renderProgress = 0f
-            targetInteractiveProgress = initialProgress.coerceIn(0.003f, 0.985f)
-
-            handler.post {
-                if (curlGeneration != gen) {
-                    if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                    return@post
-                }
-                uploadSnapshotOnGlThread(snapshot, recycleSnapshotAfterUpload)
-                renderMode = CurlRenderMode.INTERACTIVE
-                animOnComplete = null
-                drawGlFrame()
-                post uiPost@{
-                    if (curlGeneration != gen) return@uiPost
-                    onReadyToAdvanceUnderneath()
-                    postOnAnimation {
-                        if (curlGeneration != gen || !isCurling) return@postOnAnimation
-                        glHandler?.post {
-                            if (curlGeneration == gen && renderMode == CurlRenderMode.INTERACTIVE) {
-                                scheduleVsyncOnGlThread()
-                            }
-                        }
+        isCurling = true
+        renderProgress = 0f
+        renderDirection = if (forward) 1f else -1f
+        renderTouchY = touchY
+        onSurfaceLost = unavailable
+        val fail: () -> Unit = {
+            if (gen == curlGeneration) {
+                isCurling = false
+                textureUpdated = null
+                onSurfaceLost = null
+                unavailable()
+            }
+        }
+        val start: () -> Unit = {
+            val handler = glHandler
+            if (handler == null || !surfaceReady) {
+                fail()
+            } else {
+                handler.post {
+                    if (curlGeneration != gen) return@post
+                    uploadSnapshotOnGlThread(snapshot, false)
+                    if (hasUploadedTexture) {
+                        textureUpdated = { if (gen == curlGeneration) presented() }
+                        drawGlFrame()
+                    } else {
+                        post { fail() }
                     }
                 }
             }
         }
-
-        val handler = glHandler
-        if (surfaceReady && handler != null) {
-            startCurl(handler)
-            return
-        }
-
-        if (!isAttachedToWindow || glInitFailed) {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            onReadyToAdvanceUnderneath()
-            return
-        }
-
-        // Queue while GL context initialization completes on the first frames after attach
-        pendingGlReadyAction = {
-            val readyHandler = glHandler
-            if (curlGeneration == gen && surfaceReady && readyHandler != null) {
-                startCurl(readyHandler)
-            } else {
-                if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                if (curlGeneration == gen) onReadyToAdvanceUnderneath()
+        when {
+            surfaceReady -> start()
+            !isAttachedToWindow || glInitFailed -> fail()
+            else -> {
+                pendingGlReadyAction = start
+                pendingGlFallbackAction = fail
+                postDelayed(pendingFallbackRunnable, 120L)
             }
         }
-        pendingGlFallbackAction = {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            if (curlGeneration == gen) onReadyToAdvanceUnderneath()
+    }
+
+    fun beginDrag(progress: Float, touchY: Float) {
+        val gen = curlGeneration
+        glHandler?.post {
+            if (gen == curlGeneration) renderMode = CurlRenderMode.INTERACTIVE
         }
-        postDelayed(pendingFallbackRunnable, 120L)
+        updateCurlProgress(progress, touchY)
     }
 
     fun updateCurlProgress(progress: Float, touchYFraction: Float = renderTouchY) {
@@ -341,17 +327,15 @@ internal class OpenGLPageCurlTextureView(context: Context) :
 
     fun settleInteractiveCurl(
         completeTurn: Boolean,
+        animatedTap: Boolean,
         onSettled: (completed: Boolean) -> Unit,
     ) {
         if (!isCurling) {
             onSettled(completeTurn)
             return
         }
-        val gen = ++curlGeneration
-        val start = renderProgress.coerceIn(0f, 1f)
+        val gen = curlGeneration
         val target = if (completeTurn) 1f else 0f
-        val distance = abs(target - start)
-        val durationMs = (135L + (distance * 195f).toLong()).coerceIn(110L, 300L)
 
         val handler = glHandler
         if (!surfaceReady || handler == null) {
@@ -365,122 +349,35 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         handler.post {
             if (curlGeneration != gen) return@post
             renderMode = CurlRenderMode.ANIMATED
-            animStartProgress = start
+            animStartProgress = renderProgress
+            val distance = abs(target - animStartProgress)
+            val durationMs = if (animatedTap) 310L else (135L + (distance * 195f).toLong()).coerceIn(110L, 300L)
             animTargetProgress = target
             animStartTimeNs = 0L
             animDurationNs = durationMs * 1_000_000L
             animGeneration = gen
             animOnComplete = {
                 post {
-                    if (curlGeneration == gen) {
-                        isCurling = false
-                    }
-                    onSettled(completeTurn)
+                    if (curlGeneration == gen) onSettled(completeTurn)
                 }
             }
             scheduleVsyncOnGlThread()
         }
     }
 
-    /**
-     * Performs a full animated page-curl turn (for edge taps or quick flicks).
-     */
-    fun performAnimatedCurl(
-        snapshot: Bitmap,
-        forward: Boolean,
-        touchYFraction: Float = 0.58f,
-        recycleSnapshotAfterUpload: Boolean = false,
-        onReadyToAdvanceUnderneath: () -> Unit,
-        onFinished: () -> Unit = {},
-    ) {
-        cancelPendingGlAction()
-        val gen = ++curlGeneration
-
-        val startCurl: (Handler) -> Unit = { handler ->
-            isCurling = true
-            renderDirection = if (forward) 1f else -1f
-            renderTouchY = touchYFraction.coerceIn(0.15f, 0.85f)
-            renderProgress = 0f
-
-            handler.post {
-                if (curlGeneration != gen) {
-                    if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                    return@post
-                }
-                uploadSnapshotOnGlThread(snapshot, recycleSnapshotAfterUpload)
-                renderMode = CurlRenderMode.IDLE
-                animOnComplete = null
-                drawGlFrame()
-                post uiPost@{
-                    if (curlGeneration != gen) return@uiPost
-                    onReadyToAdvanceUnderneath()
-                    postOnAnimation {
-                        if (curlGeneration != gen || !isCurling) return@postOnAnimation
-                        val activeHandler = glHandler
-                        if (!surfaceReady || activeHandler == null) {
-                            isCurling = false
-                            onFinished()
-                            return@postOnAnimation
-                        }
-                        activeHandler.post glPost@{
-                            if (curlGeneration != gen) return@glPost
-                            renderMode = CurlRenderMode.ANIMATED
-                            animStartProgress = 0f
-                            animTargetProgress = 1f
-                            animStartTimeNs = 0L
-                            animDurationNs = 310_000_000L
-                            animGeneration = gen
-                            animOnComplete = {
-                                post {
-                                    if (curlGeneration == gen) {
-                                        isCurling = false
-                                    }
-                                    onFinished()
-                                }
-                            }
-                            scheduleVsyncOnGlThread()
-                        }
-                    }
-                }
-            }
-        }
-
-        val handler = glHandler
-        if (surfaceReady && handler != null) {
-            startCurl(handler)
-            return
-        }
-
-        if (!isAttachedToWindow || glInitFailed) {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            isCurling = false
-            onReadyToAdvanceUnderneath()
-            onFinished()
-            return
-        }
-
-        pendingGlReadyAction = {
-            val readyHandler = glHandler
-            if (curlGeneration == gen && surfaceReady && readyHandler != null) {
-                startCurl(readyHandler)
-            } else {
-                if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                if (curlGeneration == gen) {
+    fun clearOverlay(cleared: () -> Unit) {
+        val gen = curlGeneration
+        glHandler?.post {
+            if (gen != curlGeneration) return@post
+            textureUpdated = {
+                if (gen == curlGeneration) {
                     isCurling = false
-                    onReadyToAdvanceUnderneath()
-                    onFinished()
+                    onSurfaceLost = null
+                    cleared()
                 }
             }
+            clearGlBufferOnGlThread()
         }
-        pendingGlFallbackAction = {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            if (curlGeneration == gen) {
-                isCurling = false
-                onReadyToAdvanceUnderneath()
-                onFinished()
-            }
-        }
-        postDelayed(pendingFallbackRunnable, 120L)
     }
 
     // ------------------------------------------------------------------
@@ -505,7 +402,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         surfaceHeight = height.coerceAtLeast(1)
         glHandler?.post {
             GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-            if (isCurling) drawGlFrame()
+            if (hasUploadedTexture) drawGlFrame()
         }
     }
 
@@ -514,6 +411,10 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         cancelPendingGlAction()
         surfaceReady = false
         isCurling = false
+        textureUpdated = null
+        val lost = onSurfaceLost
+        onSurfaceLost = null
+        lost?.invoke()
         val thread = glThread
         val handler = glHandler
         glThread = null
@@ -528,7 +429,19 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         return true
     }
 
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        if (!surfaceReady) {
+            // Consume the initial transparent frame before arming a snapshot.
+            surfaceReady = true
+            val queued = pendingGlReadyAction
+            cancelPendingGlAction()
+            queued?.invoke()
+            return
+        }
+        val presented = textureUpdated ?: return
+        textureUpdated = null
+        presented()
+    }
 
     // ------------------------------------------------------------------
     // EGL14 + GLES20 rendering (GL thread only)
@@ -632,16 +545,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             GLES20.glClearColor(0f, 0f, 0f, 0f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-            surfaceReady = true
             glInitFailed = false
-
-            post {
-                val queued = pendingGlReadyAction
-                removeCallbacks(pendingFallbackRunnable)
-                pendingGlReadyAction = null
-                pendingGlFallbackAction = null
-                queued?.invoke()
-            }
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize OpenGL ES 2.0 page curl", t)
             markGlInitFailed()
