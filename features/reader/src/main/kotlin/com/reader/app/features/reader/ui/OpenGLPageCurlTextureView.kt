@@ -873,7 +873,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 float lx = (uDirection > 0.0) ? vUv.x : (1.0 - vUv.x);
                 // Organic diagonal paper taper driven by vertical touch/drag origin
                 float dragBias = clamp((uTouchY - 0.5) * 2.2, -1.0, 1.0);
-                float baseTilt = (abs(dragBias) < 0.12) ? 0.28 : dragBias;
+                float baseTilt = mix(0.28, dragBias, smoothstep(0.04, 0.20, abs(dragBias)));
                 float tiltMag = 0.068 * clamp(uAspect / 0.56, 0.75, 1.35);
                 float tilt = -baseTilt * tiltMag * (vUv.y - 0.5) * sin(uProgress * PI);
                 float cylX = uCylinderX + tilt;
@@ -895,7 +895,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 float lift = 1.0 - exp(-5.0 * sin(0.5 * angle));
                 float strength = lift * smoothstep(-0.045, 0.045, paperRightEdgeX);
                 vec4 shadow = castShadowColor(lx - paperRightEdgeX, strength);
-                float coverage = 1.0 - lift * smoothstep(paperRightEdgeX - aa, paperRightEdgeX, lx);
+                float coverage = 1.0 - smoothstep(0.0, aa, fed)
+                    * smoothstep(paperRightEdgeX - aa, paperRightEdgeX, lx);
                 float contactPx = max(freeEdge - lx, 0.0) / uPixelX;
                 float contact = strength * smoothstep(0.0, aa, paperRightEdgeX - freeEdge)
                     * (0.22 * exp(-contactPx / 26.0) + 0.06 * exp(-contactPx / 98.0));
@@ -905,59 +906,34 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     return;
                 }
 
-                // 2) Cylinder arc region: (cylX, paperRightEdgeX]
-                if (lx > cylX) {
-                    float sinTheta = clamp((lx - cylX) / R, 0.0, 1.0);
-                    float theta = asin(sinTheta);
+                // Both mappings meet at theta = 0 on the cylinder axis.
+                float axisDist = lx - cylX;
+                float flatDist = max(-axisDist, 0.0);
+                float sinTheta = clamp(axisDist / R, 0.0, 1.0);
+                float theta = asin(sinTheta);
+                float frontS = cylX + R * theta - flatDist;
+                vec3 front = texture2D(uTexture, mapUv(frontS, vUv.y)).rgb;
+                float crease = 1.0 - 0.07 * exp(-flatDist / (60.0 * uPixelX))
+                    * lift * (1.0 - smoothstep(0.0, 0.25, sinTheta));
+                float shade = 0.84 + 0.16 * cos(theta);
+                vec3 lit = (front * shade + vec3(0.04 * pow(sinTheta, 3.0)))
+                    * crease * (1.0 - contact);
 
-                    // Upper-half backside wrapping over cylinder crest
-                    float sUpper = cylX + R * (PI - theta);
-                    if (fed >= halfPiArc && sUpper <= 1.0) {
-                        vec3 tex = texture2D(uTexture, mapUv(sUpper, vUv.y)).rgb;
-                        vec3 paperBack = mix(uPaperColor, tex, 0.13);
-                        float diffuse = 0.72 + 0.28 * sin(theta);
-                        float spec = 0.11 * pow(sin(theta * 0.85), 5.0);
-                        vec3 lit = clamp(paperBack * diffuse + vec3(spec), 0.0, 1.0);
-                        gl_FragColor = mix(shadow, vec4(lit, 1.0), coverage);
-                        return;
-                    }
-
-                    // Lower-half front sheet lifting onto the cylinder
-                    float sLower = cylX + R * theta;
-                    if (sLower <= 1.0) {
-                        vec3 tex = texture2D(uTexture, mapUv(sLower, vUv.y)).rgb;
-                        float shade = 0.84 + 0.16 * cos(theta);
-                        float graze = 0.04 * pow(sinTheta, 3.0);
-                        vec3 lit = clamp(tex * shade + vec3(graze), 0.0, 1.0);
-                        gl_FragColor = mix(shadow, vec4(lit * (1.0 - contact), 1.0), coverage);
-                        return;
-                    }
-
-                    gl_FragColor = shadow;
-                    return;
-                }
-
-                // 3) Region ahead of cylinder axis (lx <= cylX):
-                // Check if the folded-over backside flap reaches this pixel
-                float sBack = 2.0 * cylX + PI * R - lx;
-                if (sBack <= 1.0) {
-                    vec3 tex = texture2D(uTexture, mapUv(sBack, vUv.y)).rgb;
+                // Blend over the projected free edge, including while it is on the arc.
+                float edgeDist = lx - freeEdge;
+                if (edgeDist > 0.0) {
+                    float backS = cylX + R * (PI - theta) + flatDist;
+                    vec3 tex = texture2D(uTexture, mapUv(backS, vUv.y)).rgb;
                     vec3 paperBack = mix(uPaperColor, tex, 0.13);
-                    float foldDist = cylX - lx;
-                    float edgeDist = 1.0 - sBack;
-                    float shade = 0.90 + 0.10 * exp(-foldDist * 8.5);
-                    float paperRim = 0.09 * (1.0 - smoothstep(0.0, 0.008, edgeDist));
-                    vec3 lit = clamp(paperBack * shade + vec3(paperRim), 0.0, 1.0);
-                    vec3 frontUnder = texture2D(uTexture, mapUv(lx, vUv.y)).rgb * (1.0 - contact);
-                    float flapAA = smoothstep(0.0, aa, edgeDist);
-                    gl_FragColor = vec4(mix(frontUnder, lit, flapAA), 1.0);
-                    return;
+                    float flatShade = 0.90 + 0.10 * exp(-flatDist * 8.5);
+                    float arcShade = 0.72 + 0.28 * sinTheta;
+                    float diffuse = mix(flatShade, arcShade, smoothstep(0.0, 0.24, sinTheta));
+                    float spec = 0.11 * pow(sin(theta * 0.85), 5.0);
+                    float rim = 0.09 * (1.0 - smoothstep(0.0, 9.0 * uPixelX, edgeDist));
+                    vec3 back = clamp(paperBack * diffuse + vec3(spec + rim), 0.0, 1.0);
+                    lit = mix(lit, back, smoothstep(0.0, aa, edgeDist));
                 }
-
-                // Otherwise flat uncurled front sheet (with attached contact shadow under flap trailing edge)
-                vec3 front = texture2D(uTexture, mapUv(lx, vUv.y)).rgb;
-                float preCrease = 1.0 - 0.07 * exp(-(cylX - lx) / (60.0 * uPixelX)) * lift;
-                gl_FragColor = vec4(front * (1.0 - contact) * preCrease, 1.0);
+                gl_FragColor = mix(shadow, vec4(lit, 1.0), coverage);
             }
         """.trimIndent()
     }
