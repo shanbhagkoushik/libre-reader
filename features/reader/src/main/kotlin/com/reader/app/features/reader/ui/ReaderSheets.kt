@@ -1305,6 +1305,9 @@ internal fun ReadingSettingsSheet(
                         PaperToggle("Haptic feedback", paper.haptics, palette) {
                             onPaperChange(paper.copy(haptics = it))
                         }
+                        PaperToggle("Page edges", paper.edges, palette) {
+                            onPaperChange(paper.copy(edges = it))
+                        }
                     }
                 }
 

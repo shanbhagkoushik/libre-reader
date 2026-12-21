@@ -708,10 +708,7 @@ fun ReaderScreen(
         showPdfNoteDialog
     val overallBookProgress = when {
         book == null -> 0f
-        book.isPdf -> {
-            val total = book.pageCount.coerceAtLeast(1)
-            if (total <= 1) 1f else ((pdfPage + 1).toFloat() / total.toFloat()).coerceIn(0f, 1f)
-        }
+        book.isPdf -> pdfReadingFraction(pdfPage, book.pageCount)
         else -> epubProgress.coerceIn(0f, 1f)
     }
 
@@ -851,6 +848,17 @@ fun ReaderScreen(
                         },
                     )
                 }
+            }
+
+            if (book != null && preferencesLoaded && state.error == null &&
+                paper.edges && settings.pageTurnStyle != "Scroll" && !hasFloatingOverlay &&
+                (!book.isPdf || book.pageCount > 1)
+            ) {
+                PageStackEdges(
+                    progress = overallBookProgress,
+                    palette = activePalette,
+                    modifier = Modifier.matchParentSize().statusBarsPadding().navigationBarsPadding(),
+                )
             }
 
             // Top 2dp quiet book-wide progress bar

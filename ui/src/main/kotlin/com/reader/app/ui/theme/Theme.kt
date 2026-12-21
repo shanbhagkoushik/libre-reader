@@ -196,6 +196,8 @@ enum class LibrePageTheme(
  * Shared support & decorative color tokens.
  */
 object LibreDesignTokens {
+    val PageStackWidth = 4.dp
+    val PageStackLine = 0.4.dp
     val SheetHorizontalPadding = 24.dp
     val SheetRowPadding = 12.dp
     val HighlightSand = Color(0xFFEED286)
