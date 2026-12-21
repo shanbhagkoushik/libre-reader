@@ -1299,6 +1299,9 @@ internal fun ReadingSettingsSheet(
                                 style = LibreTextStyles.Caption12.copy(color = palette.secondaryText),
                             )
                         }
+                        PaperToggle("Page sounds", paper.sounds, palette) {
+                            onPaperChange(paper.copy(sounds = it))
+                        }
                         PaperToggle("Haptic feedback", paper.haptics, palette) {
                             onPaperChange(paper.copy(haptics = it))
                         }

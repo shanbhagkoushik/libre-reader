@@ -476,10 +476,7 @@ fun ReaderScreen(
         paper = it
         it.save(readerPreferences)
     }
-    val feedbackView = androidx.compose.ui.platform.LocalView.current
-    val feedback = remember(feedbackView, paper.haptics) {
-        if (paper.haptics) PageTurnHaptics(feedbackView) else null
-    }
+    val feedback = rememberTurnFeedback(context, paper)
 
     var settings by remember {
         mutableStateOf(
