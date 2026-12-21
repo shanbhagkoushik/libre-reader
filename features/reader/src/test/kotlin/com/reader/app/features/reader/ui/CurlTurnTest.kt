@@ -1,0 +1,128 @@
+package com.reader.app.features.reader.ui
+
+import com.reader.app.features.reader.ui.CurlTurn.Action
+import com.reader.app.features.reader.ui.CurlTurn.Phase
+import kotlin.math.PI
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CurlTurnTest {
+    private fun show(turn: CurlTurn) {
+        assertEquals(Action.SHOW, turn.captured())
+        assertEquals(Phase.FIRST_FRAME, turn.phase)
+        assertEquals(Action.NONE, turn.destinationPresented())
+        assertEquals(Action.ADVANCE, turn.firstFramePresented())
+        assertEquals(Action.NONE, turn.firstFramePresented())
+        assertEquals(Phase.DESTINATION, turn.phase)
+    }
+
+    @Test
+    fun normalDragWaitsForDestinationThenSettlesOnce() {
+        val turn = CurlTurn(1, interactive = true)
+        show(turn)
+        assertEquals(Action.DRAG, turn.destinationPresented())
+        assertEquals(Action.COMPLETE, turn.release(true))
+        assertEquals(Action.NONE, turn.release(false))
+        assertEquals(Action.CLEAR, turn.settled())
+        assertEquals(Action.FINISH, turn.cleared())
+        assertEquals(Phase.DONE, turn.phase)
+    }
+
+    @Test
+    fun cancelHoldsOverlayUntilOriginalPageIsPresented() {
+        val turn = CurlTurn(-1, interactive = true)
+        show(turn)
+        assertEquals(Action.DRAG, turn.destinationPresented())
+        assertEquals(Action.CANCEL, turn.release(false))
+        assertEquals(Action.RESTORE, turn.settled())
+        assertEquals(Action.NONE, turn.cleared())
+        assertEquals(Phase.RESTORING, turn.phase)
+        assertEquals(Action.CLEAR, turn.restored())
+        assertEquals(Action.FINISH, turn.cleared())
+    }
+
+    @Test
+    fun releaseImmediatelyAfterCapturePreservesFirstFrameCallback() {
+        val turn = CurlTurn(1, interactive = true)
+        assertEquals(Action.SHOW, turn.captured())
+        assertEquals(Action.NONE, turn.release(true))
+        assertEquals(Action.ADVANCE, turn.firstFramePresented())
+        assertEquals(Action.COMPLETE, turn.destinationPresented())
+        assertEquals(Action.CLEAR, turn.settled())
+        assertEquals(Action.FINISH, turn.cleared())
+    }
+
+    @Test
+    fun cancelBeforeAdvanceNeverRestoresAnUnchangedReader() {
+        val early = CurlTurn(1, interactive = true)
+        assertEquals(Action.NONE, early.release(false))
+        assertEquals(Action.FINISH, early.captured())
+
+        val queued = CurlTurn(1, interactive = true)
+        assertEquals(Action.SHOW, queued.captured())
+        assertEquals(Action.NONE, queued.release(false))
+        assertEquals(Action.CLEAR, queued.firstFramePresented())
+        assertEquals(Action.FINISH, queued.cleared())
+    }
+
+    @Test
+    fun cancelWhileDestinationIsLoadingWaitsBeforeRestoring() {
+        val turn = CurlTurn(1, interactive = true)
+        show(turn)
+        assertEquals(Action.NONE, turn.release(false))
+        assertEquals(Action.CANCEL, turn.destinationPresented())
+        assertEquals(Action.RESTORE, turn.settled())
+        assertEquals(Action.CLEAR, turn.restored())
+    }
+
+    @Test
+    fun twoFastTurnsCaptureInOrderAndIgnoreStaleCallbacks() {
+        val first = CurlTurn(1, interactive = false)
+        show(first)
+        assertEquals(Action.COMPLETE, first.destinationPresented())
+        first.queueNext(-1, 0.64f)
+        first.queueNext(1, 0.65f)
+        first.queueNext(-1, 0.64f)
+        assertEquals(Action.CLEAR, first.settled())
+        assertNull(first.takeNext())
+        assertEquals(Action.FINISH, first.cleared())
+        val next = CurlTurn(checkNotNull(first.takeNext()), interactive = false)
+        assertEquals(1, next.delta)
+        assertNull(first.takeNext())
+        assertEquals(Action.NONE, first.settled())
+        assertEquals(Action.NONE, first.firstFramePresented())
+        show(next)
+        assertEquals(Action.COMPLETE, next.destinationPresented())
+        assertEquals(Action.CLEAR, next.settled())
+        assertEquals(Action.FINISH, next.cleared())
+    }
+
+    @Test
+    fun earlyFlickAndUnavailableSurfaceRespectReleaseDecision() {
+        val flick = CurlTurn(1, interactive = true)
+        assertEquals(Action.NONE, flick.release(true))
+        assertTrue(flick.playFullAnimation)
+        show(flick)
+        assertEquals(Action.COMPLETE, flick.destinationPresented())
+        for (complete in listOf(true, false)) {
+            val turn = CurlTurn(1, interactive = true)
+            turn.captured()
+            assertEquals(Action.NONE, turn.unavailable())
+            assertEquals(if (complete) Action.DIRECT else Action.FINISH, turn.release(complete))
+        }
+    }
+
+    @Test
+    fun projectedEdgeIsContinuousWhenFreeEdgeReachesCrest() {
+        val radius = 0.115f
+        val axis = 1f - PI.toFloat() * radius / 2f
+        val crest = axis + radius
+        for (offset in listOf(-0.0001f, 0f, 0.0001f)) {
+            assertEquals(crest + offset, computePageCurlRightmostEdgeX(axis + offset), 0.000001f)
+        }
+        assertEquals(1f, computePageCurlCylinderAxis(-0.1f), 0.000001f)
+        assertEquals(-0.045f, computePageCurlRightmostEdgeX(computePageCurlCylinderAxis(1.1f)), 0.000001f)
+    }
+}
