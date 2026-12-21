@@ -963,9 +963,23 @@ private fun HighlightsTabContent(
 /**
  * 3-Tab Reading Settings Bottom Sheet (Text, Page, Theme).
  */
+@Composable
+private fun PaperToggle(label: String, checked: Boolean, palette: LibrePalette, change: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = LibreTextStyles.Body16, color = palette.primaryText)
+        LibreToggle(checked = checked, onCheckedChange = change, palette = palette)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReadingSettingsSheet(
+    paper: PaperSettings,
+    onPaperChange: (PaperSettings) -> Unit,
     settings: ReaderTypographySettings,
     appearanceMode: LibreAppearanceMode,
     palette: LibrePalette,
@@ -1284,6 +1298,9 @@ internal fun ReadingSettingsSheet(
                                 text = helper,
                                 style = LibreTextStyles.Caption12.copy(color = palette.secondaryText),
                             )
+                        }
+                        PaperToggle("Haptic feedback", paper.haptics, palette) {
+                            onPaperChange(paper.copy(haptics = it))
                         }
                     }
                 }

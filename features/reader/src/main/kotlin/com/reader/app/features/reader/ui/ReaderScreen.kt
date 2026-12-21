@@ -471,6 +471,16 @@ fun ReaderScreen(
     }
     val coroutineScope = rememberCoroutineScope()
 
+    var paper by remember(readerPreferences) { mutableStateOf(PaperSettings.read(readerPreferences)) }
+    val updatePaper: (PaperSettings) -> Unit = {
+        paper = it
+        it.save(readerPreferences)
+    }
+    val feedbackView = androidx.compose.ui.platform.LocalView.current
+    val feedback = remember(feedbackView, paper.haptics) {
+        if (paper.haptics) PageTurnHaptics(feedbackView) else null
+    }
+
     var settings by remember {
         mutableStateOf(
             ReaderTypographySettings(
@@ -760,6 +770,7 @@ fun ReaderScreen(
                 book.isPdf -> {
                     PdfReader(
                         book = book,
+                        feedback = feedback,
                         initialPage = state.progress?.lastPage ?: 0,
                         pageTurn = settings.pageTurnStyle,
                         palette = activePalette,
@@ -793,6 +804,7 @@ fun ReaderScreen(
                         book = book,
                         initialChapter = state.progress?.currentChapter ?: 0,
                         initialChapterProgress = state.progress?.chapterProgress ?: 0f,
+                        feedback = feedback,
                         initialCfi = state.progress?.currentCfi.orEmpty(),
                         settings = settings,
                         palette = activePalette,
@@ -1087,6 +1099,8 @@ fun ReaderScreen(
         if (showReadingSettingsSheet) {
             ReadingSettingsSheet(
                 settings = settings,
+                paper = paper,
+                onPaperChange = updatePaper,
                 appearanceMode = appearanceMode,
                 palette = activePalette,
                 onDismiss = { showReadingSettingsSheet = false },
@@ -1108,6 +1122,7 @@ fun ReaderScreen(
                     }
                 },
                 onResetDefaults = {
+                    updatePaper(PaperSettings())
                     val defaultTheme = if (appearanceMode == LibreAppearanceMode.DARK) {
                         LibrePageTheme.MIDNIGHT
                     } else {
@@ -1220,6 +1235,7 @@ fun ReaderScreen(
 @Composable
 private fun EpubReader(
     book: BookEntity,
+    feedback: PageTurnFeedback?,
     initialChapter: Int,
     initialChapterProgress: Float,
     initialCfi: String,
@@ -1297,6 +1313,7 @@ private fun EpubReader(
         },
         update = { host ->
             host.hasFloatingOverlay = hasFloatingOverlay
+            host.feedback = feedback
             host.onCenterTapCallback = onCenterTap
             host.onZoomChangedCallback = onZoomChanged
             host.setThemeColors(
@@ -3120,6 +3137,7 @@ private class EpubReaderView(
 @Composable
 private fun PdfReader(
     book: BookEntity,
+    feedback: PageTurnFeedback?,
     initialPage: Int,
     pageTurn: String,
     palette: LibrePalette,
@@ -3184,6 +3202,7 @@ private fun PdfReader(
         factory = { host },
         update = { view ->
             view.hasFloatingOverlay = hasFloatingOverlay
+            view.feedback = feedback
             view.onCenterTapCallback = onCenterTap
             view.onZoomChangedCallback = onZoomChanged
             view.updateMode(pageTurn)
