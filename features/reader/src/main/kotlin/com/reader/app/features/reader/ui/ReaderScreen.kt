@@ -1374,6 +1374,32 @@ open class ReaderPageCurlHost(
     private var isSlideDragging = false
     private var isInteractiveCurlDragging = false
     private var turn: CurlTurn? = null
+    internal var feedback: PageTurnFeedback? = null
+    private var motion: TurnMotion? = null
+    private var samplingFold = false
+    private val sampleTurn = object : Runnable {
+        override fun run() {
+            val active = motion ?: return
+            val position = if (samplingFold) curlView.currentProgress
+                else abs(reader.translationX - panX) / width.coerceAtLeast(1)
+            active.sample(position, SystemClock.uptimeMillis())
+            postOnAnimation(this)
+        }
+    }
+
+    private fun startFeedback(delta: Int, fold: Boolean = false) {
+        val listener = feedback ?: return
+        stopFeedback(false)
+        motion = TurnMotion(delta, fold, listener, SystemClock.uptimeMillis())
+        samplingFold = fold
+        if (fold || turnMode == "Slide") postOnAnimation(sampleTurn)
+    }
+
+    private fun stopFeedback(completed: Boolean) {
+        removeCallbacks(sampleTurn)
+        motion?.end(completed)
+        motion = null
+    }
     private val isCaptureInFlight get() = turn?.phase == CurlTurn.Phase.CAPTURING
     private var lastInteractiveProgress = 0f
     private var currentTouchYFraction = 0.58f
@@ -1551,6 +1577,7 @@ open class ReaderPageCurlHost(
                     releaseCurl(false)
                 }
                 if (isSlideDragging) {
+                    stopFeedback(false)
                     isSlideDragging = false
                     activeSlideDelta = 0
                     reader.animate().translationX(panX).alpha(1f).setDuration(140L).start()
@@ -1638,6 +1665,7 @@ open class ReaderPageCurlHost(
                             "Slide" -> {
                                 cancelChildTouch(event)
                                 isSlideDragging = true
+                                startFeedback(delta)
                                 activeSlideDelta = delta
                                 lastSlideDx = totalDx
                                 reader.translationX = panX + totalDx
@@ -1695,6 +1723,7 @@ open class ReaderPageCurlHost(
                             .setInterpolator(DecelerateInterpolator())
                             .withEndAction {
                                 onTurnImmediate(delta)
+                                stopFeedback(true)
                                 reader.translationX = panX - exitOffset * 0.35f
                                 reader.animate()
                                     .translationX(panX)
@@ -1704,6 +1733,7 @@ open class ReaderPageCurlHost(
                             }
                             .start()
                     } else {
+                        stopFeedback(false)
                         reader.animate()
                             .translationX(panX)
                             .setDuration(140L)
@@ -1802,9 +1832,16 @@ open class ReaderPageCurlHost(
                 onTurnImmediate(if (restoring) -current.delta else current.delta)
                 if (reader !is EpubReaderView) ready()
             }
-            CurlTurn.Action.DRAG -> curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction)
+            CurlTurn.Action.DRAG -> {
+                startFeedback(current.delta, fold = true)
+                curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction)
+            }
             CurlTurn.Action.COMPLETE, CurlTurn.Action.CANCEL -> {
+                val complete = action == CurlTurn.Action.COMPLETE
+                if (complete && motion == null) startFeedback(current.delta, fold = true)
+                if (!complete) stopFeedback(false)
                 curlView.settleInteractiveCurl(action == CurlTurn.Action.COMPLETE, current.playFullAnimation) {
+                    stopFeedback(complete)
                     dispatchCurl(current, current.settled())
                 }
             }
@@ -1812,7 +1849,9 @@ open class ReaderPageCurlHost(
                 afterPresentation(current) { dispatchCurl(current, current.cleared()) }
             }
             CurlTurn.Action.DIRECT -> {
+                startFeedback(current.delta)
                 onTurnImmediate(current.delta)
+                stopFeedback(true)
                 finishCurl()
             }
             CurlTurn.Action.FINISH -> finishCurl()
@@ -1820,6 +1859,7 @@ open class ReaderPageCurlHost(
     }
 
     private fun finishCurl() {
+        stopFeedback(false)
         val next = turn?.takeNext()
         turn = null
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
@@ -1866,6 +1906,7 @@ open class ReaderPageCurlHost(
         when (turnMode) {
             "Flip" -> startCurl(delta, interactive = false)
             "Slide" -> {
+                startFeedback(delta)
                 val offset = if (delta > 0) -width * 0.22f else width * 0.22f
                 reader.animate()
                     .translationX(panX + offset)
@@ -1874,6 +1915,7 @@ open class ReaderPageCurlHost(
                     .setInterpolator(DecelerateInterpolator())
                     .withEndAction {
                         onTurnImmediate(delta)
+                        stopFeedback(true)
                         reader.translationX = panX - offset
                         reader.animate()
                             .translationX(panX)
@@ -1885,11 +1927,13 @@ open class ReaderPageCurlHost(
                     .start()
             }
             "Fade" -> {
+                startFeedback(delta)
                 reader.animate()
                     .alpha(0.18f)
                     .setDuration(110L)
                     .withEndAction {
                         onTurnImmediate(delta)
+                        stopFeedback(true)
                         reader.animate()
                             .alpha(1f)
                             .setDuration(150L)
@@ -2046,6 +2090,7 @@ open class ReaderPageCurlHost(
     }
 
     override fun onDetachedFromWindow() {
+        stopFeedback(false)
         mainHandler.removeCallbacksAndMessages(null)
         turn = null
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
