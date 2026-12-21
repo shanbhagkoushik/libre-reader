@@ -99,6 +99,12 @@ import com.reader.app.ui.theme.LibreThemeController
 import com.reader.app.ui.theme.LocalLibrePalette
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import com.reader.app.core.dao.PdfPageDao
+import com.reader.app.core.dao.pdfSearchQuery
+import com.reader.app.core.model.PdfExtractionState
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -321,7 +327,30 @@ class ReaderViewModel @Inject constructor(
     private val bookRepository: BookRepository,
     private val progressRepository: ReadingProgressRepository,
     private val pdfTextExtractionScheduler: PdfTextExtractionScheduler,
+    private val pdfPageDao: PdfPageDao,
 ) : ViewModel() {
+    internal fun retryPdfExtraction(assetId: String) = pdfTextExtractionScheduler.enqueue(assetId)
+
+    internal fun pdfSearch(assetId: String, input: String) = flow {
+        val query = pdfSearchQuery(input)
+        if (query != null) delay(250)
+        var lastCount = -1
+        var nextRefresh = 0L
+        var hits = emptyList<PdfSearchResult>()
+        pdfPageDao.observeIndexProgress(assetId).distinctUntilChanged().conflate().collect { progress ->
+            val indexing = PdfExtractionState.shouldSchedule(progress.status)
+            if (query != null && (indexing || progress.status == PdfExtractionState.COMPLETE) &&
+                (progress.indexedPages != lastCount || !indexing)
+            ) {
+                if (indexing) delay(nextRefresh - android.os.SystemClock.elapsedRealtime())
+                nextRefresh = android.os.SystemClock.elapsedRealtime() + 1000
+                hits = pdfPageDao.searchInBook(assetId, query, limit = 100).map { it.toSearchResult() }
+                lastCount = progress.indexedPages
+            }
+            emit(PdfSearchState(progress, query != null, hits))
+        }
+    }
+
     private val _state = MutableStateFlow(ReaderState())
     val state: StateFlow<ReaderState> = _state
 
@@ -1009,6 +1038,8 @@ fun ReaderScreen(
                 highlights = highlights,
                 initialTab = insideBookInitialTab,
                 initialSearchQuery = insideBookInitialQuery,
+                pdfSearch = { viewModel.pdfSearch(book.assetId, it) },
+                onRetryExtraction = { viewModel.retryPdfExtraction(book.assetId) },
                 palette = activePalette,
                 onDismiss = { showInsideBookSheet = false },
                 onSelectChapter = { targetIndex ->

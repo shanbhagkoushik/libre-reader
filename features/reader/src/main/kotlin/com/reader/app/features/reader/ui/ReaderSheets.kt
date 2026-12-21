@@ -42,6 +42,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.reader.app.core.model.PdfExtractionState
+import kotlinx.coroutines.flow.Flow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -367,6 +371,8 @@ internal fun InsideThisBookSheet(
     highlights: List<ReaderHighlightItem>,
     initialTab: Int,
     initialSearchQuery: String,
+    pdfSearch: (String) -> Flow<PdfSearchState>,
+    onRetryExtraction: () -> Unit,
     palette: LibrePalette,
     onDismiss: () -> Unit,
     onSelectChapter: (Int) -> Unit,
@@ -460,7 +466,17 @@ internal fun InsideThisBookSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            when (selectedTab) {
+            if (isPdf && selectedTab == 0 && searchQuery.isNotBlank()) {
+                // Changing the key disposes the previous collector and cancels its Room query.
+                key(searchQuery) {
+                    val search = remember { pdfSearch(searchQuery) }
+                    val result by search.collectAsStateWithLifecycle(initialValue = null)
+                    PdfSearchResults(result, palette, onRetryExtraction, Modifier.weight(1f)) { index ->
+                        onSelectChapter(index)
+                        onDismiss()
+                    }
+                }
+            } else when (selectedTab) {
                 0 -> ChaptersTabContent(
                     bookTitle = bookTitle,
                     isPdf = isPdf,
@@ -502,6 +518,50 @@ internal fun InsideThisBookSheet(
                     onDeleteHighlight = onDeleteAnnotation,
                     modifier = Modifier.weight(1f),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfSearchResults(
+    state: PdfSearchState?,
+    palette: LibrePalette,
+    retry: () -> Unit,
+    modifier: Modifier,
+    openPage: (Int) -> Unit,
+) {
+    val progress = state?.progress
+    val failed = progress?.status == PdfExtractionState.FAILED
+    val message = when {
+        progress == null -> "Searching…"
+        failed -> "Text extraction failed. Tap to retry."
+        progress.status == PdfExtractionState.NO_TEXT -> "This scanned PDF has no searchable text."
+        PdfExtractionState.shouldSchedule(progress.status) ->
+            "Indexing PDF · ${progress.indexedPages} of ${progress.total} pages indexed"
+        !state.hasQuery -> "Enter at least two letters or digits."
+        state.hits.isEmpty() -> "No matches found."
+        else -> null
+    }
+    val padding = Modifier.padding(
+        horizontal = LibreDesignTokens.SheetHorizontalPadding,
+        vertical = LibreDesignTokens.SheetRowPadding,
+    )
+    LazyColumn(modifier.fillMaxWidth()) {
+        if (message != null) item {
+            Text(
+                message,
+                modifier = Modifier.fillMaxWidth().clickable(enabled = failed, onClick = retry).then(padding),
+                style = LibreTextStyles.Label14Medium,
+                color = if (failed) palette.accent else palette.secondaryText,
+            )
+        }
+        if (!failed && progress?.status != PdfExtractionState.NO_TEXT) {
+            items(state?.hits.orEmpty(), key = { it.targetIndex }) { hit ->
+                Column(Modifier.fillMaxWidth().clickable { openPage(hit.targetIndex) }.then(padding)) {
+                    Text("Page ${hit.pageNumber}", style = LibreTextStyles.Caption12Medium, color = palette.accent)
+                    Text(hit.snippet, style = LibreTextStyles.Label14Medium, color = palette.primaryText)
+                }
             }
         }
     }
