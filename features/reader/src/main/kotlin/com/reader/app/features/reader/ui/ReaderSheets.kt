@@ -563,6 +563,14 @@ private fun PdfSearchResults(
                     Text(hit.snippet, style = LibreTextStyles.Label14Medium, color = palette.primaryText)
                 }
             }
+            if (state?.hits?.size == PDF_SEARCH_LIMIT) item {
+                Text(
+                    "Only the first $PDF_SEARCH_LIMIT matches are shown.",
+                    modifier = padding,
+                    style = LibreTextStyles.Caption12Medium,
+                    color = palette.secondaryText,
+                )
+            }
         }
     }
 }

@@ -7,6 +7,8 @@ import androidx.compose.ui.text.font.FontWeight
 import com.reader.app.core.model.PdfPageSearchMatch
 import com.reader.app.core.dao.PdfIndexProgress
 
+internal const val PDF_SEARCH_LIMIT = 100
+
 internal data class PdfSearchState(
     val progress: PdfIndexProgress,
     val hasQuery: Boolean,

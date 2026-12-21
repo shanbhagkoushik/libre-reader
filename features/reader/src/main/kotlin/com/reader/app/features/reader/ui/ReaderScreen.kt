@@ -344,7 +344,7 @@ class ReaderViewModel @Inject constructor(
             ) {
                 if (indexing) delay(nextRefresh - android.os.SystemClock.elapsedRealtime())
                 nextRefresh = android.os.SystemClock.elapsedRealtime() + 1000
-                hits = pdfPageDao.searchInBook(assetId, query, limit = 100).map { it.toSearchResult() }
+                hits = pdfPageDao.searchInBook(assetId, query, limit = PDF_SEARCH_LIMIT).map { it.toSearchResult() }
                 lastCount = progress.indexedPages
             }
             emit(PdfSearchState(progress, query != null, hits))
