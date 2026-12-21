@@ -7,9 +7,17 @@ import androidx.room.Update
 import androidx.room.Upsert
 import com.reader.app.core.model.PdfPageEntity
 import com.reader.app.core.model.PdfPageSearchMatch
+import kotlinx.coroutines.flow.Flow
+
+data class PdfIndexProgress(val status: Int, val indexedPages: Int, val total: Int)
 
 @Dao
 interface PdfPageDao {
+    @Query(
+        "SELECT text_extraction_status AS status, extracted_page_count AS indexedPages, " +
+            "page_count AS total FROM books WHERE asset_id = :assetId",
+    )
+    fun observeIndexProgress(assetId: String): Flow<PdfIndexProgress>
 
     @Upsert
     suspend fun upsertPages(pages: List<PdfPageEntity>)
@@ -97,7 +105,7 @@ interface PdfPageDao {
     @Query(
         """
         SELECT p.id, p.asset_id, p.page_index, p.text,
-               snippet(pdf_pages_fts, '<mark>', '</mark>', '...', 0, 32) AS snippet
+               snippet(pdf_pages_fts, char(57344), char(57345), ' … ', 0, 32) AS snippet
         FROM pdf_pages_fts
         JOIN pdf_pages p ON p.id = pdf_pages_fts.rowid
         WHERE pdf_pages_fts MATCH :ftsQuery AND p.asset_id = :assetId
