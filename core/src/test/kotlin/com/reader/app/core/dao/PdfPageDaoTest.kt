@@ -98,7 +98,32 @@ class PdfPageDaoTest {
         val matches = pdfPageDao.searchInBook("book-b", "relativistic*")
         assertEquals(1, matches.size)
         assertEquals(0, matches[0].pageIndex)
-        assertTrue(matches[0].snippet.contains("<mark>"))
+        assertTrue(matches[0].snippet.contains("\uE000relativistic\uE001"))
+    }
+
+    @Test
+    fun typedSearchIsSafeAndMatchesInPageOrder() = runTest {
+        insertPdfBook("pdf", pageCount = 3)
+        pdfPageDao.upsertPages(
+            listOf("red fox", "blue fox", "red foxes").mapIndexed { index, text ->
+                PdfPageEntity(assetId = "pdf", pageIndex = index, text = text)
+            },
+        )
+        val inputs = listOf("\"", "OR", "AND", "NOT", "NEAR/2", "()", "-fox", "fox*", "🔥", "x".repeat(10000))
+        for (input in inputs) {
+            // Ignored inputs are also exercised alongside a searchable term.
+            pdfSearchQuery(input)?.let { pdfPageDao.searchInBook("pdf", it) }
+            pdfPageDao.searchInBook("pdf", checkNotNull(pdfSearchQuery("red $input")))
+        }
+        val hits = pdfPageDao.searchInBook("pdf", checkNotNull(pdfSearchQuery("red fo")))
+        assertEquals(listOf(0, 2), hits.map { it.pageIndex })
+    }
+
+    @Test
+    fun quotesWordsAndPrefixesOnlyLastToken() {
+        assertEquals(null, pdfSearchQuery("\" () 🔥 a*"))
+        assertEquals("\"OR\" \"AND\" \"NOT\" \"NEAR2\" \"café*\"", pdfSearchQuery("OR AND NOT NEAR/2 -café*"))
+        assertEquals("\"東京*\"", pdfSearchQuery("東\"京"))
     }
 
     @Test
