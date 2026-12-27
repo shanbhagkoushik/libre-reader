@@ -188,8 +188,10 @@ class BookImporter @Inject constructor(
                 BookFormat.TXT -> TextBookImporter
                 BookFormat.MARKDOWN -> MarkdownBookImporter
                 BookFormat.HTML -> HtmlBookImporter
-                BookFormat.FB2 -> Fb2BookImporter
-                BookFormat.FBZ -> Fb2BookImporter
+                BookFormat.FB2, BookFormat.FBZ -> Fb2BookImporter
+                BookFormat.DOCX -> DocxBookImporter
+                BookFormat.ODT -> OdtBookImporter
+                BookFormat.RTF -> RtfBookImporter
                 else -> error("Unsupported document")
             }
             converter.convert(original, book)

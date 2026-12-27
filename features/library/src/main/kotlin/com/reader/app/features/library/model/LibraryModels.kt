@@ -68,7 +68,10 @@ enum class ContentTypeFilter(
     MARKDOWN("Markdown", BookFormat.MARKDOWN),
     HTML("HTML", BookFormat.HTML),
     FB2("FB2", BookFormat.FB2),
-    FBZ("FBZ", BookFormat.FBZ);
+    FBZ("FBZ", BookFormat.FBZ),
+    DOCX("DOCX", BookFormat.DOCX),
+    ODT("ODT", BookFormat.ODT),
+    RTF("RTF", BookFormat.RTF);
 
     fun matches(book: BookEntity) = when {
         this == ALL -> true

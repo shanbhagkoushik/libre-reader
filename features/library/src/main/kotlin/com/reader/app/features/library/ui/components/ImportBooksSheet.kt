@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -31,6 +33,12 @@ import com.reader.app.ui.theme.LibreDesignTokens
 import com.reader.app.ui.theme.LibrePalette
 import com.reader.app.ui.theme.LibreTextStyles
 import com.reader.app.ui.theme.LocalLibrePalette
+
+private val conversionGroups = listOf(
+    listOf(BookFormat.TXT, BookFormat.MARKDOWN, BookFormat.HTML),
+    listOf(BookFormat.FB2, BookFormat.FBZ),
+    listOf(BookFormat.DOCX, BookFormat.ODT, BookFormat.RTF),
+)
 
 val LIBRE_ALL_IMPORT_MIMES = BookFormat.pickerTypes
 val LIBRE_EPUB_IMPORT_MIMES = arrayOf("application/epub+zip")
@@ -59,6 +67,7 @@ fun ImportBooksBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 28.dp),
         ) {
             LibreSheetHeader(
@@ -71,7 +80,7 @@ fun ImportBooksBottomSheet(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = BookFormat.entries.joinToString(" · ") { it.label },
+                text = "Text and document files are converted to EPUB on this device.",
                 style = LibreTextStyles.Body16.copy(color = palette.secondaryText),
                 modifier = Modifier.padding(horizontal = 24.dp),
             )
@@ -103,6 +112,22 @@ fun ImportBooksBottomSheet(
                         onDismiss()
                         onPickFiles(LIBRE_PDF_IMPORT_MIMES)
                     },
+                )
+            }
+
+            for (formats in conversionGroups) {
+                Text(
+                    text = formats.joinToString(" · ") { it.label },
+                    style = LibreTextStyles.Label16Medium.copy(color = palette.primaryText),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = LibreDesignTokens.SheetHorizontalPadding)
+                        .clickable {
+                            onDismiss()
+                            val types = formats.flatMap { it.mimes.asList() } + "application/octet-stream"
+                            onPickFiles(types.distinct().toTypedArray())
+                        }
+                        .padding(vertical = LibreDesignTokens.SheetRowPadding),
                 )
             }
 
