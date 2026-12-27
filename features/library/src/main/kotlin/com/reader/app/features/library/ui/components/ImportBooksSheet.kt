@@ -25,18 +25,19 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.reader.app.ui.R
+import com.reader.app.data.importer.BookFormat
 import com.reader.app.ui.components.LibreSheetHeader
 import com.reader.app.ui.theme.LibreDesignTokens
 import com.reader.app.ui.theme.LibrePalette
 import com.reader.app.ui.theme.LibreTextStyles
 import com.reader.app.ui.theme.LocalLibrePalette
 
-val LIBRE_ALL_IMPORT_MIMES = arrayOf("application/epub+zip", "application/pdf")
+val LIBRE_ALL_IMPORT_MIMES = BookFormat.pickerTypes
 val LIBRE_EPUB_IMPORT_MIMES = arrayOf("application/epub+zip")
 val LIBRE_PDF_IMPORT_MIMES = arrayOf("application/pdf")
 
 /**
- * Import books bottom sheet for EPUB and PDF selection.
+ * Import books from the system document picker.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,7 +71,7 @@ fun ImportBooksBottomSheet(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "A whole world, right on your device.",
+                text = BookFormat.entries.joinToString(" · ") { it.label },
                 style = LibreTextStyles.Body16.copy(color = palette.secondaryText),
                 modifier = Modifier.padding(horizontal = 24.dp),
             )
@@ -182,4 +183,19 @@ private fun ImportFormatCard(
             )
         }
     }
+}
+
+@Composable
+internal fun ImportProgressDialog(stage: String, cancel: () -> Unit) {
+    val palette = LocalLibrePalette.current
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = cancel,
+        containerColor = palette.surface,
+        text = { Text(stage.ifBlank { "Importing…" }, color = palette.primaryText, style = LibreTextStyles.Body16) },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = cancel) {
+                Text("Cancel", color = palette.accent, style = LibreTextStyles.Label16Medium)
+            }
+        },
+    )
 }

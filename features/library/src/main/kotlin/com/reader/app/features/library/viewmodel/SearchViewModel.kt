@@ -82,7 +82,7 @@ class SearchViewModel @Inject constructor(
             try {
                 val result = repository.searchBooks(
                     currentQuery,
-                    _contentTypeFilter.value?.contentType,
+                    _contentTypeFilter.value,
                     _readingStatusFilter.value?.name,
                 )
                 _uiState.value = SearchUiState.Success(

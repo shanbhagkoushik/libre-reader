@@ -1,6 +1,7 @@
 package com.reader.app.features.library.model
 
 import com.reader.app.core.model.BookEntity
+import com.reader.app.data.importer.BookFormat
 import com.reader.app.core.model.CollectionEntity
 import com.reader.app.core.model.ReadingProgressEntity
 import kotlinx.coroutines.flow.Flow
@@ -57,12 +58,20 @@ enum class LibraryFilter(
  */
 enum class ContentTypeFilter(
     val displayName: String,
-    val contentType: Int?
+    val format: BookFormat?,
 ) {
     ALL("All Types", null),
-    EBOOK("Books", BookEntity.CONTENT_TYPE_EBOOK),
-    AUDIOBOOK("Audiobooks", BookEntity.CONTENT_TYPE_AUDIOBOOK),
-    PDF("PDFs", BookEntity.CONTENT_TYPE_PDF),
+    EBOOK("EPUB", BookFormat.EPUB),
+    AUDIOBOOK("Audiobooks", null),
+    PDF("PDF", BookFormat.PDF),
+    TXT("TXT", BookFormat.TXT);
+
+    fun matches(book: BookEntity) = when {
+        this == ALL -> true
+        book.isAudiobook -> this == AUDIOBOOK
+        book.isPdf -> this == PDF
+        else -> format == BookFormat.ebookAt(book.path)
+    }
 }
 
 /**
@@ -123,7 +132,7 @@ data class BookDisplayModel(
         get() = when (book.contentType) {
             BookEntity.CONTENT_TYPE_AUDIOBOOK -> "Audiobook"
             BookEntity.CONTENT_TYPE_PDF -> "PDF"
-            else -> if (book.isSample) "Sample" else "Book"
+            else -> if (book.isSample) "Sample" else BookFormat.ebookAt(book.path).label
         }
 }
 

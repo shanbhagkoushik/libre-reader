@@ -54,7 +54,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        incomingUri.value = intent?.data
+        if (savedInstanceState == null) incomingUri.value = intent?.importUri()
         enableEdgeToEdge()
         setContent {
             ReaderTheme {
@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    MainScreen(initialUri = incomingUri.value)
+                    MainScreen(initialUri = incomingUri.value, onUriConsumed = { incomingUri.value = null })
                 }
             }
         }
@@ -71,19 +71,25 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incomingUri.value = intent.data
+        incomingUri.value = intent.importUri()
     }
 }
 
+private fun Intent.importUri(): Uri? =
+    data?.takeIf { action == Intent.ACTION_VIEW && (it.scheme == "content" || it.scheme == "file") }
+
 @Composable
-fun MainScreen(initialUri: Uri? = null) {
+fun MainScreen(initialUri: Uri? = null, onUriConsumed: () -> Unit = {}) {
     val navController = rememberNavController()
     val importViewModel: BookImportViewModel = hiltViewModel()
     val libraryViewModel: LibraryViewModel = hiltViewModel()
     val collectionViewModel: CollectionViewModel = hiltViewModel()
 
     LaunchedEffect(initialUri) {
-        initialUri?.let(importViewModel::import)
+        initialUri?.let {
+            importViewModel.import(it)
+            onUriConsumed()
+        }
     }
 
     val navigateToTopTab: (LibreNavTab) -> Unit = { tab ->

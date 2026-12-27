@@ -91,6 +91,8 @@ fun LibraryScreen(
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
 
     val isImporting by importViewModel.isImporting.collectAsStateWithLifecycle()
+    val stage by importViewModel.stage.collectAsStateWithLifecycle()
+    if (isImporting) com.reader.app.features.library.ui.components.ImportProgressDialog(stage, importViewModel::cancel)
     val importMessage by importViewModel.message.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -121,8 +123,7 @@ fun LibraryScreen(
         filterState.filter != LibraryFilter.ALL
 
     val activeFilterSummary = when {
-        filterState.contentTypeFilter == ContentTypeFilter.EBOOK -> "EPUB"
-        filterState.contentTypeFilter == ContentTypeFilter.PDF -> "PDF"
+        filterState.contentTypeFilter != ContentTypeFilter.ALL -> filterState.contentTypeFilter.displayName
         filterState.readingStatusFilter != ReadingStatusFilter.ALL -> filterState.readingStatusFilter.displayName
         else -> null
     }
@@ -283,27 +284,15 @@ fun LibraryScreen(
                                         onDismissRequest = { showFilterMenu = false },
                                         modifier = Modifier.background(palette.surface),
                                     ) {
-                                        DropdownMenuItem(
-                                            text = { Text("All formats", color = palette.primaryText) },
-                                            onClick = {
-                                                viewModel.setContentTypeFilter(ContentTypeFilter.ALL)
-                                                showFilterMenu = false
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("EPUB books", color = palette.primaryText) },
-                                            onClick = {
-                                                viewModel.setContentTypeFilter(ContentTypeFilter.EBOOK)
-                                                showFilterMenu = false
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("PDF documents", color = palette.primaryText) },
-                                            onClick = {
-                                                viewModel.setContentTypeFilter(ContentTypeFilter.PDF)
-                                                showFilterMenu = false
-                                            },
-                                        )
+                                        ContentTypeFilter.entries.filter { it.format != null || it == ContentTypeFilter.ALL }.forEach { format ->
+                                            DropdownMenuItem(
+                                                text = { Text(if (format == ContentTypeFilter.ALL) "All formats" else format.displayName, color = palette.primaryText) },
+                                                onClick = {
+                                                    viewModel.setContentTypeFilter(format)
+                                                    showFilterMenu = false
+                                                },
+                                            )
+                                        }
                                         ReadingStatusFilter.values().forEach { status ->
                                             DropdownMenuItem(
                                                 text = {
@@ -522,7 +511,7 @@ private fun EmptyLibraryContent(
         Spacer(modifier = Modifier.height(14.dp))
 
         Text(
-            text = "EPUB & PDF · Yours to keep, offline",
+            text = "Your books stay on this device",
             style = LibreTextStyles.Caption12.copy(color = palette.secondaryText),
             textAlign = TextAlign.Center,
         )

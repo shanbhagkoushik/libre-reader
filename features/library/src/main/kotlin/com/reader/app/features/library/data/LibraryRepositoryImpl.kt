@@ -67,7 +67,7 @@ class LibraryRepositoryImpl @Inject constructor(
 
         if (filterState.contentTypeFilter != ContentTypeFilter.ALL) {
             filtered = filtered.filter {
-                it.book.contentType == filterState.contentTypeFilter.contentType
+                filterState.contentTypeFilter.matches(it.book)
             }
         }
 
@@ -267,14 +267,14 @@ class LibraryRepositoryImpl @Inject constructor(
 
     override suspend fun searchBooks(
         query: String,
-        contentTypeFilter: Int?,
+        contentTypeFilter: ContentTypeFilter?,
         readingStatusFilter: String?,
     ): SearchResult {
         val books = bookRepository.searchBooks(query).first()
         var filteredBooks = hydrateBooks(books)
 
         if (contentTypeFilter != null) {
-            filteredBooks = filteredBooks.filter { it.book.contentType == contentTypeFilter }
+            filteredBooks = filteredBooks.filter { contentTypeFilter.matches(it.book) }
         }
 
         if (!readingStatusFilter.isNullOrBlank() && readingStatusFilter != "ALL") {
