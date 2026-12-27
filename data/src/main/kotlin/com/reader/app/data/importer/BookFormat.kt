@@ -9,7 +9,9 @@ enum class BookFormat(val label: String, val extensions: List<String>, vararg va
     PDF("PDF", listOf("pdf"), "application/pdf"),
     TXT("TXT", listOf("txt"), "text/plain"),
     MARKDOWN("Markdown", listOf("md", "markdown", "mdown", "mkd"), "text/markdown", "text/x-markdown", "application/markdown"),
-    HTML("HTML", listOf("html", "htm", "xhtml"), "text/html", "application/xhtml+xml");
+    HTML("HTML", listOf("html", "htm", "xhtml"), "text/html", "application/xhtml+xml"),
+    FB2("FB2", listOf("fb2"), "application/x-fictionbook+xml", "application/fb2+xml", "application/x-fb2"),
+    FBZ("FBZ", listOf("fbz", "fb2.zip"), "application/x-zip-compressed-fb2", "application/x-fictionbook+zip", "application/zip");
 
     val readingName get() = "converted-${name.lowercase(Locale.ROOT)}.epub"
 
@@ -40,6 +42,10 @@ internal fun detectFormat(name: String, header: ByteArray, file: File, mime: Str
                 require(hint == null || hint == BookFormat.EPUB) { "This is an EPUB with the wrong file extension" }
                 return BookFormat.EPUB
             }
+            if (zip.entries().asSequence().any { it.name.endsWith(".fb2", true) }) {
+                require(hint == null || hint == BookFormat.FBZ) { "This is a zipped FictionBook with the wrong extension" }
+                return BookFormat.FBZ
+            }
             error("Unsupported or damaged book archive")
         }
     }
@@ -55,9 +61,11 @@ internal fun detectFormat(name: String, header: ByteArray, file: File, mime: Str
         if (Regex("""(?is)^(?:<\?xml.*?\?>\s*)?<(?:!doctype\s+html|html|head|body|h1|article)\b""").containsMatchIn(sample)) return BookFormat.HTML
         if (Regex("""(?m)^#{1,2}\s+\S""").containsMatchIn(sample)) return BookFormat.MARKDOWN
     }
+    require(hint != BookFormat.FBZ) { "Invalid FictionBook archive" }
+    if (hint == null && Regex("""(?is)^(?:<\?xml.*?\?>\s*)?<(?:[\w.-]+:)?FictionBook\b""").containsMatchIn(sample)) return BookFormat.FB2
     if (hint != null) return hint
     val type = mime?.substringBefore(';')?.lowercase(Locale.ROOT)
-    return BookFormat.entries.firstOrNull { type != null && type in it.mimes && it != BookFormat.PDF && it != BookFormat.EPUB }
+    return BookFormat.entries.firstOrNull { type != null && type in it.mimes && it in setOf(BookFormat.TXT, BookFormat.HTML, BookFormat.MARKDOWN, BookFormat.FB2) }
         ?: if (!name.contains('.') && (type == null || type == "application/octet-stream")) BookFormat.TXT
         else error("Unsupported file format")
 }
