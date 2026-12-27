@@ -15,6 +15,9 @@ import com.reader.app.data.repository.ReadingProgressRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -35,7 +38,7 @@ import javax.inject.Singleton
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
- * Imports user-picked EPUB and PDF documents into the local library.
+ * Imports user-picked documents into the local library.
  *
  * Files are copied into app-private storage (`filesDir/books/<assetId>/`), so no
  * external storage permission is required: the source is always a SAF URI granted
@@ -64,14 +67,14 @@ class BookImporter @Inject constructor(
 
     /**
      * Copies the document behind [uri] into app storage, extracts metadata and
-     * inserts / replaces the corresponding [BookEntity].
+     * inserts the corresponding [BookEntity].
      *
      * Always returns a result; IO and parse errors are reported as [ImportResult.Failure].
      */
-    suspend fun import(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun import(uri: Uri, progress: ImportProgress = ImportProgress {}): ImportResult = withContext(Dispatchers.IO) {
         importMutex.withLock {
             try {
-                importInternal(uri)
+                importInternal(uri, progress)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SecurityException) {
@@ -88,7 +91,10 @@ class BookImporter @Inject constructor(
     // Import pipeline
     // ------------------------------------------------------------------
 
-    private suspend fun importInternal(uri: Uri): ImportResult {
+    private suspend fun importInternal(uri: Uri, progress: ImportProgress): ImportResult {
+        val ctx = currentCoroutineContext()
+        val checkpoint = { ctx.ensureActive() }
+        progress.report("Reading document…")
         val displayName = queryDisplayName(uri)
             ?.takeIf { it.isNotBlank() }
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
@@ -102,17 +108,19 @@ class BookImporter @Inject constructor(
 
         val tempFile = File.createTempFile("book-import-", ".tmp", context.cacheDir)
         try {
-            val fileSize = copyToTempFile(uri, tempFile)
+            val fileSize = copyToTempFile(uri, tempFile, checkpoint)
                 ?: return ImportResult.Failure("Could not open the selected file")
             if (fileSize <= 0L) {
                 return ImportResult.Failure("The selected file is empty")
             }
 
             val header = readHeader(tempFile, HEADER_BYTES)
-            val assetId = computeBookAssetId(tempFile)
-            val fileType = detectType(header, tempFile, mimeHint)
-                ?: return ImportResult.Failure("Unsupported file")
-            if (fileType == FileType.PDF && readPdfPageCount(tempFile) <= 0) {
+            val assetId = computeBookAssetId(tempFile, checkpoint)
+            if (bookRepository.getByAssetId(assetId) != null) {
+                return ImportResult.Failure("This book is already in your library")
+            }
+            val fileType = detectFormat(displayName, header, tempFile, mimeHint)
+            if (fileType == BookFormat.PDF && readPdfPageCount(tempFile) <= 0) {
                 return ImportResult.Failure("The selected PDF could not be opened")
             }
 
@@ -121,7 +129,11 @@ class BookImporter @Inject constructor(
                 return ImportResult.Failure("Could not create the books directory")
             }
 
-            // A re-import of the same document replaces its previous copy.
+            progress.report("Preparing ${fileType.label}…")
+            if (fileType != BookFormat.PDF && fileType != BookFormat.EPUB) {
+                return importConverted(tempFile, booksRoot, assetId, displayName, fileType, progress, checkpoint)
+            }
+            // The database has no record for this ID. Only orphaned files can remain.
             val bookDir = File(booksRoot, assetId)
             if (bookDir.exists()) {
                 bookDir.deleteRecursively()
@@ -132,8 +144,8 @@ class BookImporter @Inject constructor(
 
             val extension = sanitizeExtension(displayName.substringAfterLast('.', ""))
                 ?: when (fileType) {
-                    FileType.EPUB -> "epub"
-                    FileType.PDF -> "pdf"
+                    BookFormat.EPUB -> "epub"
+                    else -> "pdf"
                 }
             val sourceFile = File(bookDir, "source.$extension")
             if (!moveFile(tempFile, sourceFile)) {
@@ -141,13 +153,75 @@ class BookImporter @Inject constructor(
             }
 
             return when (fileType) {
-                FileType.EPUB -> importEpub(assetId, displayName, sourceFile, bookDir, fileSize)
-                FileType.PDF -> importPdf(assetId, displayName, sourceFile, fileSize)
+                BookFormat.EPUB -> importEpub(assetId, displayName, sourceFile, bookDir, fileSize)
+                else -> importPdf(assetId, displayName, sourceFile, fileSize)
             }
         } finally {
             if (tempFile.exists()) {
                 tempFile.delete()
             }
+        }
+    }
+
+    private suspend fun importConverted(
+        source: File,
+        books: File,
+        id: String,
+        name: String,
+        format: BookFormat,
+        progress: ImportProgress,
+        checkpoint: () -> Unit,
+    ): ImportResult {
+        val stage = File(books, ".pending-$id")
+        val destination = File(books, id)
+        if (stage.exists()) stage.deleteRecursively()
+        check(stage.mkdir()) { "Could not prepare import" }
+        try {
+            val suffix = format.extensions.firstOrNull { name.endsWith(".$it", true) }
+            val extension = suffix ?: format.extensions.first()
+            val original = File(stage, "source.$extension")
+            check(moveFile(source, original)) { "Could not keep the original document" }
+            val title = (if (suffix != null) name.dropLast(suffix.length + 1) else name).substringAfterLast('/')
+                .trim().ifBlank { "Untitled" }
+            val book = ConvertedBook(stage, id, title, checkpoint)
+            val converter = when (format) {
+                BookFormat.TXT -> TextBookImporter
+                else -> error("Unsupported document")
+            }
+            converter.convert(original, book)
+            progress.report("Writing EPUB…")
+            val epub = EpubWriter.write(book, format)
+            val metadata = ZipFile(epub).use { readEpubMetadata(it) }
+            require(metadata.spineCount == book.chapters.size) { "Incomplete EPUB" }
+            book.prepareReaderCopy()
+            check(book.work.deleteRecursively()) { "Could not clean conversion files" }
+            val now = System.currentTimeMillis()
+            val record = BookEntity(
+                assetId = id, assetGuid = id, title = book.title, sortTitle = book.title.lowercase(Locale.ROOT),
+                author = book.author, sortAuthor = book.author.lowercase(Locale.ROOT),
+                contentType = BookEntity.CONTENT_TYPE_EBOOK, fileSize = original.length(),
+                path = File(destination, epub.name).absolutePath, epubId = metadata.identifier,
+                coverUrl = book.cover?.let { File(destination, "extracted/$it").absolutePath }.orEmpty(),
+                seriesId = book.series, sequenceNumber = book.sequence.toDoubleOrNull() ?: 0.0,
+                sequenceDisplayName = book.sequence, creationDate = now, modificationDate = now, lastEngagedDate = now,
+            )
+            progress.report("Saving to library…")
+            checkpoint()
+            // Do not interrupt publication between the directory rename and Room registration.
+            withContext(NonCancellable) {
+                if (destination.exists()) check(destination.deleteRecursively())
+                check(stage.renameTo(destination)) { "Could not save the converted book" }
+                try {
+                    bookRepository.insert(record)
+                } catch (failure: Exception) {
+                    destination.deleteRecursively()
+                    throw failure
+                }
+                ensureProgress(id, null, metadata.spineCount, 0)
+            }
+            return ImportResult.Success(id, book.title, record.contentType)
+        } finally {
+            if (stage.exists()) stage.deleteRecursively()
         }
     }
 
@@ -325,7 +399,7 @@ class BookImporter @Inject constructor(
         }
     }
 
-    private fun copyToTempFile(uri: Uri, target: File): Long? {
+    private fun copyToTempFile(uri: Uri, target: File, checkpoint: () -> Unit): Long? {
         val input: InputStream = try {
             context.contentResolver.openInputStream(uri)
         } catch (e: Exception) {
@@ -338,6 +412,7 @@ class BookImporter @Inject constructor(
                 val buffer = ByteArray(COPY_BUFFER_SIZE)
                 var total = 0L
                 while (true) {
+                    checkpoint()
                     val read = stream.read(buffer)
                     if (read < 0) break
                     if (read == 0) continue
@@ -406,33 +481,6 @@ class BookImporter @Inject constructor(
         if (name.isEmpty()) return ""
         val dot = name.lastIndexOf('.')
         return if (dot > 0) name.substring(0, dot).trim() else name
-    }
-
-    // ------------------------------------------------------------------
-    // Type detection
-    // ------------------------------------------------------------------
-
-    private fun detectType(header: ByteArray, file: File, mimeHint: String?): FileType? {
-        if (startsWith(header, PDF_MAGIC)) return FileType.PDF
-        if (mimeHint?.equals(EPUB_MIME, ignoreCase = true) == true) return FileType.EPUB
-        if (hasEpubContainer(file)) return FileType.EPUB
-        return null
-    }
-
-    private fun startsWith(bytes: ByteArray, prefix: ByteArray): Boolean {
-        if (bytes.size < prefix.size) return false
-        for (index in prefix.indices) {
-            if (bytes[index] != prefix[index]) return false
-        }
-        return true
-    }
-
-    private fun hasEpubContainer(file: File): Boolean {
-        return try {
-            ZipFile(file).use { zip -> zip.getEntry(CONTAINER_PATH) != null }
-        } catch (e: Exception) {
-            false
-        }
     }
 
     // ------------------------------------------------------------------
@@ -680,8 +728,6 @@ class BookImporter @Inject constructor(
     // Models
     // ------------------------------------------------------------------
 
-    private enum class FileType { EPUB, PDF }
-
     private data class EpubMetadata(
         val title: String,
         val creators: List<String>,
@@ -694,21 +740,20 @@ class BookImporter @Inject constructor(
         const val TAG = "BookImporter"
         const val BOOKS_DIR = "books"
         const val CONTAINER_PATH = "META-INF/container.xml"
-        const val EPUB_MIME = "application/epub+zip"
         const val HEADER_BYTES = 64 * 1024
         const val COPY_BUFFER_SIZE = 32 * 1024
         const val MAX_ENTRIES = 20_000
         const val MAX_EXTRACTED_BYTES = 512L * 1024L * 1024L
         const val MAX_FILE_BYTES = 1024L * 1024L * 1024L
-        val PDF_MAGIC = byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2D) // "%PDF-"
     }
 }
 
-internal fun computeBookAssetId(file: File): String {
+internal fun computeBookAssetId(file: File, checkpoint: () -> Unit = {}): String {
     val digest = MessageDigest.getInstance("SHA-256")
     file.inputStream().buffered().use { input ->
         val buffer = ByteArray(32 * 1024)
         while (true) {
+            checkpoint()
             val read = input.read(buffer)
             if (read < 0) break
             if (read > 0) digest.update(buffer, 0, read)
