@@ -135,6 +135,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var cylLoc = -1
     private var paperLoc = -1
     private var aspectLoc = -1
+    private var pixelLoc = -1
     private var touchYLoc = -1
 
     private val quadBuffer: FloatBuffer = ByteBuffer
@@ -242,7 +243,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 if (rawT >= 1f) {
                     val completion = animOnComplete
                     animOnComplete = null
-                    clearGlBufferOnGlThread()
+                    renderMode = CurlRenderMode.IDLE
+                    // Keep the source opaque until the original page is restored.
+                    if (animTargetProgress == 0f) drawGlFrame()
                     completion?.invoke()
                 } else {
                     drawGlFrame()
@@ -252,81 +255,65 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         }
     }
 
-    /**
-     * Starts an interactive finger-dragged curl. Uploads [snapshot] to GLES20 texture once,
-     * swaps the initial opaque `progress = 0f` frame onto screen, and then invokes
-     * [onReadyToAdvanceUnderneath] on the UI thread so the underlying reader advances cleanly
-     * behind the opaque snapshot with zero flicker.
-     */
-    fun beginInteractiveCurl(
+    @Volatile private var textureUpdated: (() -> Unit)? = null
+    private var onSurfaceLost: (() -> Unit)? = null
+
+    fun showSnapshot(
         snapshot: Bitmap,
         forward: Boolean,
-        initialProgress: Float = 0.005f,
-        touchYFraction: Float = 0.58f,
-        recycleSnapshotAfterUpload: Boolean = false,
-        onReadyToAdvanceUnderneath: () -> Unit,
+        touchY: Float,
+        presented: () -> Unit,
+        unavailable: () -> Unit,
     ) {
         cancelPendingGlAction()
         val gen = ++curlGeneration
-
-        val startCurl: (Handler) -> Unit = { handler ->
-            isCurling = true
-            renderDirection = if (forward) 1f else -1f
-            renderTouchY = touchYFraction.coerceIn(0.15f, 0.85f)
-            renderProgress = 0f
-            targetInteractiveProgress = initialProgress.coerceIn(0.003f, 0.985f)
-
-            handler.post {
-                if (curlGeneration != gen) {
-                    if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                    return@post
-                }
-                uploadSnapshotOnGlThread(snapshot, recycleSnapshotAfterUpload)
-                renderMode = CurlRenderMode.INTERACTIVE
-                animOnComplete = null
-                drawGlFrame()
-                post uiPost@{
-                    if (curlGeneration != gen) return@uiPost
-                    onReadyToAdvanceUnderneath()
-                    postOnAnimation {
-                        if (curlGeneration != gen || !isCurling) return@postOnAnimation
-                        glHandler?.post {
-                            if (curlGeneration == gen && renderMode == CurlRenderMode.INTERACTIVE) {
-                                scheduleVsyncOnGlThread()
-                            }
-                        }
+        isCurling = true
+        renderProgress = 0f
+        renderDirection = if (forward) 1f else -1f
+        renderTouchY = touchY
+        onSurfaceLost = unavailable
+        val fail: () -> Unit = {
+            if (gen == curlGeneration) {
+                isCurling = false
+                textureUpdated = null
+                onSurfaceLost = null
+                unavailable()
+            }
+        }
+        val start: () -> Unit = {
+            val handler = glHandler
+            if (handler == null || !surfaceReady) {
+                fail()
+            } else {
+                handler.post {
+                    if (curlGeneration != gen) return@post
+                    uploadSnapshotOnGlThread(snapshot, false)
+                    if (hasUploadedTexture) {
+                        textureUpdated = { if (gen == curlGeneration) presented() }
+                        drawGlFrame()
+                    } else {
+                        post { fail() }
                     }
                 }
             }
         }
-
-        val handler = glHandler
-        if (surfaceReady && handler != null) {
-            startCurl(handler)
-            return
-        }
-
-        if (!isAttachedToWindow || glInitFailed) {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            onReadyToAdvanceUnderneath()
-            return
-        }
-
-        // Queue while GL context initialization completes on the first frames after attach
-        pendingGlReadyAction = {
-            val readyHandler = glHandler
-            if (curlGeneration == gen && surfaceReady && readyHandler != null) {
-                startCurl(readyHandler)
-            } else {
-                if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                if (curlGeneration == gen) onReadyToAdvanceUnderneath()
+        when {
+            surfaceReady -> start()
+            !isAttachedToWindow || glInitFailed -> fail()
+            else -> {
+                pendingGlReadyAction = start
+                pendingGlFallbackAction = fail
+                postDelayed(pendingFallbackRunnable, 120L)
             }
         }
-        pendingGlFallbackAction = {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            if (curlGeneration == gen) onReadyToAdvanceUnderneath()
+    }
+
+    fun beginDrag(progress: Float, touchY: Float) {
+        val gen = curlGeneration
+        glHandler?.post {
+            if (gen == curlGeneration) renderMode = CurlRenderMode.INTERACTIVE
         }
-        postDelayed(pendingFallbackRunnable, 120L)
+        updateCurlProgress(progress, touchY)
     }
 
     fun updateCurlProgress(progress: Float, touchYFraction: Float = renderTouchY) {
@@ -340,17 +327,15 @@ internal class OpenGLPageCurlTextureView(context: Context) :
 
     fun settleInteractiveCurl(
         completeTurn: Boolean,
+        animatedTap: Boolean,
         onSettled: (completed: Boolean) -> Unit,
     ) {
         if (!isCurling) {
             onSettled(completeTurn)
             return
         }
-        val gen = ++curlGeneration
-        val start = renderProgress.coerceIn(0f, 1f)
+        val gen = curlGeneration
         val target = if (completeTurn) 1f else 0f
-        val distance = abs(target - start)
-        val durationMs = (135L + (distance * 195f).toLong()).coerceIn(110L, 300L)
 
         val handler = glHandler
         if (!surfaceReady || handler == null) {
@@ -364,122 +349,35 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         handler.post {
             if (curlGeneration != gen) return@post
             renderMode = CurlRenderMode.ANIMATED
-            animStartProgress = start
+            animStartProgress = renderProgress
+            val distance = abs(target - animStartProgress)
+            val durationMs = if (animatedTap) 310L else (135L + (distance * 195f).toLong()).coerceIn(110L, 300L)
             animTargetProgress = target
             animStartTimeNs = 0L
             animDurationNs = durationMs * 1_000_000L
             animGeneration = gen
             animOnComplete = {
                 post {
-                    if (curlGeneration == gen) {
-                        isCurling = false
-                    }
-                    onSettled(completeTurn)
+                    if (curlGeneration == gen) onSettled(completeTurn)
                 }
             }
             scheduleVsyncOnGlThread()
         }
     }
 
-    /**
-     * Performs a full animated page-curl turn (for edge taps or quick flicks).
-     */
-    fun performAnimatedCurl(
-        snapshot: Bitmap,
-        forward: Boolean,
-        touchYFraction: Float = 0.58f,
-        recycleSnapshotAfterUpload: Boolean = false,
-        onReadyToAdvanceUnderneath: () -> Unit,
-        onFinished: () -> Unit = {},
-    ) {
-        cancelPendingGlAction()
-        val gen = ++curlGeneration
-
-        val startCurl: (Handler) -> Unit = { handler ->
-            isCurling = true
-            renderDirection = if (forward) 1f else -1f
-            renderTouchY = touchYFraction.coerceIn(0.15f, 0.85f)
-            renderProgress = 0f
-
-            handler.post {
-                if (curlGeneration != gen) {
-                    if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                    return@post
-                }
-                uploadSnapshotOnGlThread(snapshot, recycleSnapshotAfterUpload)
-                renderMode = CurlRenderMode.IDLE
-                animOnComplete = null
-                drawGlFrame()
-                post uiPost@{
-                    if (curlGeneration != gen) return@uiPost
-                    onReadyToAdvanceUnderneath()
-                    postOnAnimation {
-                        if (curlGeneration != gen || !isCurling) return@postOnAnimation
-                        val activeHandler = glHandler
-                        if (!surfaceReady || activeHandler == null) {
-                            isCurling = false
-                            onFinished()
-                            return@postOnAnimation
-                        }
-                        activeHandler.post glPost@{
-                            if (curlGeneration != gen) return@glPost
-                            renderMode = CurlRenderMode.ANIMATED
-                            animStartProgress = 0f
-                            animTargetProgress = 1f
-                            animStartTimeNs = 0L
-                            animDurationNs = 310_000_000L
-                            animGeneration = gen
-                            animOnComplete = {
-                                post {
-                                    if (curlGeneration == gen) {
-                                        isCurling = false
-                                    }
-                                    onFinished()
-                                }
-                            }
-                            scheduleVsyncOnGlThread()
-                        }
-                    }
-                }
-            }
-        }
-
-        val handler = glHandler
-        if (surfaceReady && handler != null) {
-            startCurl(handler)
-            return
-        }
-
-        if (!isAttachedToWindow || glInitFailed) {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            isCurling = false
-            onReadyToAdvanceUnderneath()
-            onFinished()
-            return
-        }
-
-        pendingGlReadyAction = {
-            val readyHandler = glHandler
-            if (curlGeneration == gen && surfaceReady && readyHandler != null) {
-                startCurl(readyHandler)
-            } else {
-                if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-                if (curlGeneration == gen) {
+    fun clearOverlay(cleared: () -> Unit) {
+        val gen = curlGeneration
+        glHandler?.post {
+            if (gen != curlGeneration) return@post
+            textureUpdated = {
+                if (gen == curlGeneration) {
                     isCurling = false
-                    onReadyToAdvanceUnderneath()
-                    onFinished()
+                    onSurfaceLost = null
+                    cleared()
                 }
             }
+            clearGlBufferOnGlThread()
         }
-        pendingGlFallbackAction = {
-            if (recycleSnapshotAfterUpload && !snapshot.isRecycled) snapshot.recycle()
-            if (curlGeneration == gen) {
-                isCurling = false
-                onReadyToAdvanceUnderneath()
-                onFinished()
-            }
-        }
-        postDelayed(pendingFallbackRunnable, 120L)
     }
 
     // ------------------------------------------------------------------
@@ -504,7 +402,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         surfaceHeight = height.coerceAtLeast(1)
         glHandler?.post {
             GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-            if (isCurling) drawGlFrame()
+            if (hasUploadedTexture) drawGlFrame()
         }
     }
 
@@ -513,6 +411,10 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         cancelPendingGlAction()
         surfaceReady = false
         isCurling = false
+        textureUpdated = null
+        val lost = onSurfaceLost
+        onSurfaceLost = null
+        lost?.invoke()
         val thread = glThread
         val handler = glHandler
         glThread = null
@@ -527,7 +429,19 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         return true
     }
 
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        if (!surfaceReady) {
+            // Consume the initial transparent frame before arming a snapshot.
+            surfaceReady = true
+            val queued = pendingGlReadyAction
+            cancelPendingGlAction()
+            queued?.invoke()
+            return
+        }
+        val presented = textureUpdated ?: return
+        textureUpdated = null
+        presented()
+    }
 
     // ------------------------------------------------------------------
     // EGL14 + GLES20 rendering (GL thread only)
@@ -608,6 +522,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             cylLoc = GLES20.glGetUniformLocation(shaderProgram, "uCylinderX")
             paperLoc = GLES20.glGetUniformLocation(shaderProgram, "uPaperColor")
             aspectLoc = GLES20.glGetUniformLocation(shaderProgram, "uAspect")
+            pixelLoc = GLES20.glGetUniformLocation(shaderProgram, "uPixelX")
             touchYLoc = GLES20.glGetUniformLocation(shaderProgram, "uTouchY")
 
             val texIds = IntArray(1)
@@ -630,16 +545,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             GLES20.glClearColor(0f, 0f, 0f, 0f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-            surfaceReady = true
             glInitFailed = false
-
-            post {
-                val queued = pendingGlReadyAction
-                removeCallbacks(pendingFallbackRunnable)
-                pendingGlReadyAction = null
-                pendingGlFallbackAction = null
-                queued?.invoke()
-            }
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize OpenGL ES 2.0 page curl", t)
             markGlInitFailed()
@@ -706,6 +612,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         GLES20.glUniform1f(progLoc, p)
         GLES20.glUniform1f(dirLoc, renderDirection)
         GLES20.glUniform1f(cylLoc, cylAxis)
+        GLES20.glUniform1f(pixelLoc, 1f / surfaceWidth.coerceAtLeast(1))
         GLES20.glUniform3f(paperLoc, paperColorR, paperColorG, paperColorB)
         if (aspectLoc >= 0) {
             GLES20.glUniform1f(aspectLoc, aspect)
@@ -842,6 +749,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             uniform float uCylinderX;
             uniform vec3 uPaperColor;
             uniform float uAspect;
+            uniform float uPixelX;
             uniform float uTouchY;
             varying vec2 vUv;
 
@@ -855,21 +763,21 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 return vec2(realX, clamp(y, 0.0, 1.0));
             }
 
-            vec4 castShadowColor(float distFromEdge, float paperRightEdgeX, float cylX) {
-                float lift = smoothstep(0.0, 0.10, 1.0 - cylX);
-                float onScreen = smoothstep(-0.04, 0.06, paperRightEdgeX);
-                float d = max(distFromEdge, 0.0);
-                float umbra = 0.30 * exp(-d * 46.0);
-                float penumbra = 0.14 * exp(-d * 13.0);
-                float alpha = clamp((umbra + penumbra) * lift * onScreen, 0.0, 0.44);
+            vec4 castShadowColor(float distFromEdge, float strength) {
+                float px = max(distFromEdge, 0.0) / uPixelX;
+                float alpha = (0.30 * exp(-px / 23.5) + 0.14 * exp(-px / 83.0)) * strength;
                 return vec4(SHADOW_RGB * alpha, alpha);
             }
 
             void main() {
+                if (uProgress <= 0.0) {
+                    gl_FragColor = vec4(texture2D(uTexture, vUv).rgb, 1.0);
+                    return;
+                }
                 float lx = (uDirection > 0.0) ? vUv.x : (1.0 - vUv.x);
                 // Organic diagonal paper taper driven by vertical touch/drag origin
                 float dragBias = clamp((uTouchY - 0.5) * 2.2, -1.0, 1.0);
-                float baseTilt = (abs(dragBias) < 0.12) ? 0.28 : dragBias;
+                float baseTilt = mix(0.28, dragBias, smoothstep(0.04, 0.20, abs(dragBias)));
                 float tiltMag = 0.068 * clamp(uAspect / 0.56, 0.75, 1.35);
                 float tilt = -baseTilt * tiltMag * (vUv.y - 0.5) * sin(uProgress * PI);
                 float cylX = uCylinderX + tilt;
@@ -881,76 +789,55 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     ? 1.0
                     : ((fed < halfPiArc) ? (cylX + R * sin(fed / R)) : (cylX + R));
 
-                // 1) Uncovered next-page region behind the curled paper edge (shadow attached flush to paperRightEdgeX)
+                // Project the same sheet onto both receivers. Until it folds back
+                // the free edge IS the silhouette and there is no contact shadow.
+                float angle = min(fed / R, PI);
+                float freeEdge = fed <= halfPiArc ? paperRightEdgeX :
+                    (fed < PI * R ? cylX + R * sin(angle) : cylX - (fed - PI * R));
+                float aa = 2.0 * uPixelX;
+                // sin(angle/2) is proportional to the square root of lift height.
+                float lift = 1.0 - exp(-5.0 * sin(0.5 * angle));
+                float strength = lift * smoothstep(-0.045, 0.045, paperRightEdgeX);
+                vec4 shadow = castShadowColor(lx - paperRightEdgeX, strength);
+                float coverage = 1.0 - smoothstep(0.0, aa, fed)
+                    * smoothstep(paperRightEdgeX - aa, paperRightEdgeX, lx);
+                float contactPx = max(freeEdge - lx, 0.0) / uPixelX;
+                float contact = strength * smoothstep(0.0, aa, paperRightEdgeX - freeEdge)
+                    * (0.22 * exp(-contactPx / 26.0) + 0.06 * exp(-contactPx / 98.0));
+
                 if (lx > paperRightEdgeX) {
-                    gl_FragColor = castShadowColor(lx - paperRightEdgeX, paperRightEdgeX, cylX);
+                    gl_FragColor = shadow;
                     return;
                 }
 
-                // 2) Cylinder arc region: (cylX, paperRightEdgeX]
-                if (lx > cylX) {
-                    float sinTheta = clamp((lx - cylX) / R, 0.0, 1.0);
-                    float theta = asin(sinTheta);
-                    float edgeAA = 1.0 - smoothstep(paperRightEdgeX - 0.0035, paperRightEdgeX, lx);
+                // Both mappings meet at theta = 0 on the cylinder axis.
+                float axisDist = lx - cylX;
+                float flatDist = max(-axisDist, 0.0);
+                float sinTheta = clamp(axisDist / R, 0.0, 1.0);
+                float theta = asin(sinTheta);
+                float frontS = cylX + R * theta - flatDist;
+                vec3 front = texture2D(uTexture, mapUv(frontS, vUv.y)).rgb;
+                float crease = 1.0 - 0.07 * exp(-flatDist / (60.0 * uPixelX))
+                    * lift * (1.0 - smoothstep(0.0, 0.25, sinTheta));
+                float shade = 0.84 + 0.16 * cos(theta);
+                vec3 lit = (front * shade + vec3(0.04 * pow(sinTheta, 3.0)))
+                    * crease * (1.0 - contact);
 
-                    // Upper-half backside wrapping over cylinder crest
-                    float sUpper = cylX + R * (PI - theta);
-                    if (fed >= halfPiArc && sUpper <= 1.0) {
-                        vec3 tex = texture2D(uTexture, mapUv(sUpper, vUv.y)).rgb;
-                        vec3 paperBack = mix(uPaperColor, tex, 0.13);
-                        float diffuse = 0.72 + 0.28 * sin(theta);
-                        float spec = 0.11 * pow(sin(theta * 0.85), 5.0);
-                        vec3 lit = clamp(paperBack * diffuse + vec3(spec), 0.0, 1.0);
-                        vec4 shadow = castShadowColor(0.0, paperRightEdgeX, cylX);
-                        gl_FragColor = mix(shadow, vec4(lit, 1.0), edgeAA);
-                        return;
-                    }
-
-                    // Lower-half front sheet lifting onto the cylinder
-                    float sLower = cylX + R * theta;
-                    if (sLower <= 1.0) {
-                        vec3 tex = texture2D(uTexture, mapUv(sLower, vUv.y)).rgb;
-                        float shade = 0.84 + 0.16 * cos(theta);
-                        float graze = 0.04 * pow(sinTheta, 3.0);
-                        vec3 lit = clamp(tex * shade + vec3(graze), 0.0, 1.0);
-                        vec4 shadow = castShadowColor(0.0, paperRightEdgeX, cylX);
-                        gl_FragColor = mix(shadow, vec4(lit, 1.0), edgeAA);
-                        return;
-                    }
-
-                    gl_FragColor = castShadowColor(0.0, paperRightEdgeX, cylX);
-                    return;
-                }
-
-                // 3) Region ahead of cylinder axis (lx <= cylX):
-                // Check if the folded-over backside flap reaches this pixel
-                float sBack = 2.0 * cylX + PI * R - lx;
-                if (sBack <= 1.0) {
-                    vec3 tex = texture2D(uTexture, mapUv(sBack, vUv.y)).rgb;
+                // Blend over the projected free edge, including while it is on the arc.
+                float edgeDist = lx - freeEdge;
+                if (edgeDist > 0.0) {
+                    float backS = cylX + R * (PI - theta) + flatDist;
+                    vec3 tex = texture2D(uTexture, mapUv(backS, vUv.y)).rgb;
                     vec3 paperBack = mix(uPaperColor, tex, 0.13);
-                    float foldDist = cylX - lx;
-                    float edgeDist = 1.0 - sBack;
-                    float shade = 0.90 + 0.10 * exp(-foldDist * 8.5);
-                    float paperRim = 0.09 * (1.0 - smoothstep(0.0, 0.008, edgeDist));
-                    vec3 lit = clamp(paperBack * shade + vec3(paperRim), 0.0, 1.0);
-                    vec3 frontUnder = texture2D(uTexture, mapUv(lx, vUv.y)).rgb * 0.78;
-                    float flapAA = smoothstep(0.0, 0.0035, edgeDist);
-                    gl_FragColor = vec4(mix(frontUnder, lit, flapAA), 1.0);
-                    return;
+                    float flatShade = 0.90 + 0.10 * exp(-flatDist * 8.5);
+                    float arcShade = 0.72 + 0.28 * sinTheta;
+                    float diffuse = mix(flatShade, arcShade, smoothstep(0.0, 0.24, sinTheta));
+                    float spec = 0.11 * pow(sin(theta * 0.85), 5.0);
+                    float rim = 0.09 * (1.0 - smoothstep(0.0, 9.0 * uPixelX, edgeDist));
+                    vec3 back = clamp(paperBack * diffuse + vec3(spec + rim), 0.0, 1.0);
+                    lit = mix(lit, back, smoothstep(0.0, aa, edgeDist));
                 }
-
-                // Otherwise flat uncurled front sheet (with attached contact shadow under flap trailing edge)
-                vec3 front = texture2D(uTexture, mapUv(lx, vUv.y)).rgb;
-                float flapTrailingX = 2.0 * cylX + PI * R - 1.0;
-                float lift = smoothstep(0.0, 0.08, 1.0 - cylX);
-                float ao = 1.0;
-                if (lx < flapTrailingX) {
-                    float d = flapTrailingX - lx;
-                    float flapUmbra = 0.22 * exp(-d * 42.0) + 0.06 * exp(-d * 11.0);
-                    ao = 1.0 - flapUmbra * lift;
-                }
-                float preCrease = 1.0 - 0.07 * exp(-max(cylX - lx, 0.0) * 18.0) * lift;
-                gl_FragColor = vec4(front * ao * preCrease, 1.0);
+                gl_FragColor = mix(shadow, vec4(lit, 1.0), coverage);
             }
         """.trimIndent()
     }
