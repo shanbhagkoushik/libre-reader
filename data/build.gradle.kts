@@ -29,6 +29,8 @@ android {
 dependencies {
     coreLibraryDesugaring(libs.desugar.nio)
     implementation(libs.jsoup)
+    implementation(libs.commonmark)
+    implementation(libs.gfm.tables)
     implementation(project(":core"))
 
     // Room
