@@ -29,6 +29,8 @@ workmanager = "2.9.0"
 pdfboxAndroid = "2.0.27.0"
 
 [libraries]
+jsoup = { module = "org.jsoup:jsoup", version = "1.24.1" }
+desugar-nio = { module = "com.android.tools:desugar_jdk_libs_nio", version = "2.0.4" }
 # AndroidX
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
