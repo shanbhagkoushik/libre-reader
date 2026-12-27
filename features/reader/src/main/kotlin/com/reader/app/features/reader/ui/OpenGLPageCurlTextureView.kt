@@ -55,6 +55,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     TextureView(context),
     TextureView.SurfaceTextureListener {
 
+    private var pendingRelease = java.util.concurrent.CountDownLatch(0)
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
     @Volatile
@@ -392,7 +393,10 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         val handler = Handler(thread.looper)
         glThread = thread
         glHandler = handler
+        val previous = pendingRelease
         handler.post {
+            // A replacement surface shares this view's EGL fields.
+            previous.await()
             initGlOnThread(surface, surfaceWidth, surfaceHeight)
         }
     }
@@ -420,9 +424,16 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         glThread = null
         glHandler = null
         if (handler != null && thread != null) {
+            val released = java.util.concurrent.CountDownLatch(1)
+            pendingRelease = released
             handler.post {
-                releaseGlOnThread()
-                thread.quitSafely()
+                try {
+                    releaseGlOnThread()
+                    surface.release()
+                } finally {
+                    released.countDown()
+                    thread.quitSafely()
+                }
             }
             return false
         }
@@ -563,6 +574,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     }
 
     private fun uploadSnapshotOnGlThread(bitmap: Bitmap, recycleAfterUpload: Boolean) {
+        hasUploadedTexture = false
         if (bitmap.isRecycled || pageTextureId == 0) return
         try {
             synchronized(bitmap) {

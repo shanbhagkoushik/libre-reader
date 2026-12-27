@@ -9,6 +9,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CurlTurnTest {
+    @Test
+    fun lostSurfaceRestoresUncommittedDragOnly() {
+        for (loading in listOf(true, false)) {
+            val turn = CurlTurn(1, true)
+            show(turn)
+            if (loading) {
+                assertEquals(Action.NONE, turn.unavailable())
+                assertEquals(Action.NONE, turn.release(true))
+                assertEquals(Action.RESTORE, turn.destinationPresented())
+            } else {
+                assertEquals(Action.DRAG, turn.destinationPresented())
+                assertEquals(Action.RESTORE, turn.unavailable())
+            }
+            assertEquals(Action.FINISH, turn.restored())
+        }
+        val committed = CurlTurn(1, false)
+        show(committed)
+        committed.destinationPresented()
+        committed.queueNext(1, 0.9f)
+        assertEquals(Action.FINISH, committed.unavailable())
+        assertNull(committed.takeNext())
+    }
+
     private fun show(turn: CurlTurn) {
         assertEquals(Action.SHOW, turn.captured())
         assertEquals(Phase.FIRST_FRAME, turn.phase)

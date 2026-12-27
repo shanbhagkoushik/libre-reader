@@ -2094,7 +2094,8 @@ open class ReaderPageCurlHost(
                         srcRect,
                         bitmap,
                         { copyResult ->
-                            if (copyResult == PixelCopy.SUCCESS && !bitmap.isRecycled) {
+                            if (!isAttachedToWindow || bitmap !== snapshotBitmap || bitmap.isRecycled) return@request
+                            if (copyResult == PixelCopy.SUCCESS) {
                                 onCaptured(bitmap)
                             } else {
                                 onCaptured(captureReaderSoftware(bitmap))
@@ -2119,15 +2120,10 @@ open class ReaderPageCurlHost(
         isInteractiveCurlDragging = false
         zoomAnimator?.cancel()
         zoomAnimator = null
-        val bmp = snapshotBitmap
+        // PixelCopy may still own the target until its callback returns.
         snapshotBitmap = null
         snapshotCanvas = null
         super.onDetachedFromWindow()
-        if (bmp != null) {
-            synchronized(bmp) {
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-        }
     }
 
     private fun normalizeMode(raw: String): String = when (raw) {
