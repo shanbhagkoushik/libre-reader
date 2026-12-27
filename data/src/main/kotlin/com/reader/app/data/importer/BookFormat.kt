@@ -7,7 +7,9 @@ import java.util.zip.ZipFile
 enum class BookFormat(val label: String, val extensions: List<String>, vararg val mimes: String) {
     EPUB("EPUB", listOf("epub"), "application/epub+zip"),
     PDF("PDF", listOf("pdf"), "application/pdf"),
-    TXT("TXT", listOf("txt"), "text/plain");
+    TXT("TXT", listOf("txt"), "text/plain"),
+    MARKDOWN("Markdown", listOf("md", "markdown", "mdown", "mkd"), "text/markdown", "text/x-markdown", "application/markdown"),
+    HTML("HTML", listOf("html", "htm", "xhtml"), "text/html", "application/xhtml+xml");
 
     val readingName get() = "converted-${name.lowercase(Locale.ROOT)}.epub"
 
@@ -46,6 +48,12 @@ internal fun detectFormat(name: String, header: ByteArray, file: File, mime: Str
     val utf16 = prefix.startsWith("\u00ff\u00fe") || prefix.startsWith("\u00fe\u00ff")
     require(utf16 || header.none { it.toInt() in 0..8 || it.toInt() in 14..31 }) {
         "This file contains binary data instead of text"
+    }
+    val sample = (if (utf16) header.toString(Charsets.UTF_16) else header.toString(Charsets.UTF_8))
+        .trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+    if (hint == null) {
+        if (Regex("""(?is)^(?:<\?xml.*?\?>\s*)?<(?:!doctype\s+html|html|head|body|h1|article)\b""").containsMatchIn(sample)) return BookFormat.HTML
+        if (Regex("""(?m)^#{1,2}\s+\S""").containsMatchIn(sample)) return BookFormat.MARKDOWN
     }
     if (hint != null) return hint
     val type = mime?.substringBefore(';')?.lowercase(Locale.ROOT)

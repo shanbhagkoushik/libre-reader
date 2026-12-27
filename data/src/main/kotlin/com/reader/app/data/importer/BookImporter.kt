@@ -186,6 +186,8 @@ class BookImporter @Inject constructor(
             val book = ConvertedBook(stage, id, title, checkpoint)
             val converter = when (format) {
                 BookFormat.TXT -> TextBookImporter
+                BookFormat.MARKDOWN -> MarkdownBookImporter
+                BookFormat.HTML -> HtmlBookImporter
                 else -> error("Unsupported document")
             }
             converter.convert(original, book)

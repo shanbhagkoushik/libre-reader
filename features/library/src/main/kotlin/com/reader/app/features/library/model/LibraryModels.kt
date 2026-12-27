@@ -64,7 +64,9 @@ enum class ContentTypeFilter(
     EBOOK("EPUB", BookFormat.EPUB),
     AUDIOBOOK("Audiobooks", null),
     PDF("PDF", BookFormat.PDF),
-    TXT("TXT", BookFormat.TXT);
+    TXT("TXT", BookFormat.TXT),
+    MARKDOWN("Markdown", BookFormat.MARKDOWN),
+    HTML("HTML", BookFormat.HTML);
 
     fun matches(book: BookEntity) = when {
         this == ALL -> true
