@@ -53,6 +53,21 @@ class CurlTurnTest {
         assertTrue(snapshotScale(1440, 3200, true) <= .5f)
     }
 
+    @Test
+    fun cornerBendsMirrorAndReleaseNeverOvershoots() {
+        assertTrue(curlRadius(5f) < curlRadius(0f))
+        val top = foldSlope(.1f, 0f, .1f, .6f)
+        assertTrue(top > 0f)
+        assertEquals(-top, foldSlope(.1f, 1f, .9f, .6f), .00001f)
+        assertEquals(0f, foldSlope(1f, 1f, .9f, .6f), 0f)
+        for (v in listOf(-2f, 1f, 6f)) {
+            val samples = (0..100).map { settleFraction(it / 100f, v) }
+            assertEquals(0f, samples.first(), 0f)
+            assertEquals(1f, samples.last(), 0f)
+            assertTrue(samples.zipWithNext().all { (a, b) -> b >= a })
+        }
+    }
+
     private fun show(turn: CurlTurn) {
         assertEquals(Action.SHOW, turn.captured())
         assertEquals(Phase.FIRST_FRAME, turn.phase)

@@ -1563,7 +1563,7 @@ open class ReaderPageCurlHost(
                             abs(event.y - downY) < touchSlop &&
                             elapsed < ViewConfiguration.getLongPressTimeout()
                         ) {
-                            currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                            currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                             when {
                                 event.x < w * 0.30f && canTurn(-1) -> turn?.queueNext(-1, curlView.currentProgress)
                                 event.x > w * 0.70f && canTurn(1) -> turn?.queueNext(1, curlView.currentProgress)
@@ -1585,7 +1585,7 @@ open class ReaderPageCurlHost(
                 lastMoveX = event.x
                 lastMoveY = event.y
                 downTimeMs = SystemClock.uptimeMillis()
-                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                 multiTouchSeen = false
                 isPanningZoom = false
                 isBlockingVerticalScroll = false
@@ -1659,7 +1659,7 @@ open class ReaderPageCurlHost(
                         val effectiveDrag = (signedDrag - touchSlop).coerceAtLeast(0f)
                         val p = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
                         sampleDrag(p, event.eventTime)
-                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                         if (turn?.phase == CurlTurn.Phase.DRAGGING) {
                             curlView.updateCurlProgress(p, currentTouchYFraction)
                         }
@@ -1692,7 +1692,7 @@ open class ReaderPageCurlHost(
                                 val w = width.coerceAtLeast(1).toFloat()
                                 val effectiveDrag = (abs(totalDx) - touchSlop).coerceAtLeast(0f)
                                 sampleDrag((effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f), event.eventTime)
-                                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                                 startCurl(delta, interactive = true)
                                 return true
                             }
@@ -1737,7 +1737,7 @@ open class ReaderPageCurlHost(
                     val flickSpeedPxPerSec = abs(dx) * 1000f / elapsed.toFloat()
                     val shouldComplete = !canceled &&
                         (lastInteractiveProgress >= 0.14f || (lastInteractiveProgress >= 0.03f && flickSpeedPxPerSec > 380f))
-                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                     sampleDrag(lastInteractiveProgress, event.eventTime)
                     releaseCurl(shouldComplete)
                     return true
@@ -1781,7 +1781,7 @@ open class ReaderPageCurlHost(
                 if (isHorizontalSwipe) {
                     isHorizontalSwipe = false
                     if (!canceled && zoomScale <= 1.03f && turnMode != "Scroll") {
-                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                         triggerAnimatedTurn(if (dx < 0f) 1 else -1)
                     }
                     return true
@@ -1808,7 +1808,7 @@ open class ReaderPageCurlHost(
                     abs(dy) < touchSlop &&
                     elapsed < ViewConfiguration.getLongPressTimeout()
                 ) {
-                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                     when {
                         event.x < w * 0.30f -> {
                             cancelChildTouch(event)
@@ -1851,6 +1851,7 @@ open class ReaderPageCurlHost(
             CurlTurn.Action.NONE -> Unit
             CurlTurn.Action.SHOW -> curlView.showSnapshot(
                 checkNotNull(snapshot), current.delta > 0, currentTouchYFraction,
+                originY = if (current.interactive) (downY / height.coerceAtLeast(1)).coerceIn(0f, 1f) else currentTouchYFraction,
                 presented = {
                     afterPresentation(current) { dispatchCurl(current, current.firstFramePresented()) }
                 },

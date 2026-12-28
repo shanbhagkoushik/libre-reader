@@ -115,3 +115,20 @@ internal fun snapshotScale(w: Int, h: Int, lowMemory: Boolean): Float {
     val pixels = if (lowMemory) 1_400_000f else 3_600_000f
     return minOf(1f, edge / maxOf(w, h), kotlin.math.sqrt(pixels / w / h))
 }
+
+internal fun curlRadius(speed: Float): Float =
+    0.077f + 0.061f / (1f + kotlin.math.abs(speed) * 0.48f)
+
+// The lifted corner leads. The far side stays flat until the bend reaches it.
+internal fun foldSlope(progress: Float, origin: Float, finger: Float, aspect: Float): Float {
+    val p = progress.coerceIn(0f, 1f)
+    val bias = (origin - .5f) * 1.4f + (finger - .5f) * .6f
+    val spread = (1f - kotlin.math.exp(-16f * p)) * (1f - p)
+    return -.32f * bias.coerceIn(-1f, 1f) * spread / aspect.coerceIn(.5f, 1.8f)
+}
+
+// Cubic Hermite with a bounded starting tangent and zero arrival speed.
+internal fun settleFraction(t: Float, tangent: Float): Float {
+    val remaining = 1f - t
+    return t * t * (3f - 2f * t) + tangent.coerceIn(0f, 3f) * t * remaining * remaining
+}

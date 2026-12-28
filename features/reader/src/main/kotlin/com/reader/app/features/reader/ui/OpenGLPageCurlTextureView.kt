@@ -17,7 +17,6 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
-import android.view.animation.PathInterpolator
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -101,7 +100,12 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     var isCurling: Boolean = false
         private set
 
-    private val curlInterpolator = PathInterpolator(0.20f, 0.92f, 0.32f, 1.0f)
+    private var origin = .5f
+    private var finger = .5f
+    private var bendSpeed = 0f
+    private var tangent = 0f
+    private var radiusLoc = -1
+    private var slopeLoc = -1
 
     private enum class CurlRenderMode {
         IDLE,
@@ -221,6 +225,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             frames++
             missed += ((interval + frameBudgetNs / 2) / frameBudgetNs - 1).coerceAtLeast(0).toInt()
         }
+        val seconds = (interval * 1e-9f).coerceIn(.001f, .05f)
+        val previous = renderProgress
+        finger += (renderTouchY - finger) * curlResponse(seconds)
         when (renderMode) {
             CurlRenderMode.IDLE -> return
 
@@ -232,8 +239,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 } else {
                     renderProgress + diff * curlResponse(interval * 1e-9f)
                 }
+                trackBend(previous, seconds)
                 drawGlFrame()
-                if (abs(target - renderProgress) >= 0.0015f) {
+                if (abs(target - renderProgress) >= .0004f || abs(renderTouchY - finger) > .001f || bendSpeed > .04f) {
                     scheduleVsyncOnGlThread()
                 } else previousFrameNs = 0L
             }
@@ -249,9 +257,10 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 } else {
                     (elapsedNs.toFloat() / animDurationNs.toFloat()).coerceIn(0f, 1f)
                 }
-                val eased = curlInterpolator.getInterpolation(rawT)
+                val eased = settleFraction(rawT, tangent)
                 renderProgress = (animStartProgress + (animTargetProgress - animStartProgress) * eased)
                     .coerceIn(0f, 1f)
+                trackBend(previous, seconds)
                 if (rawT >= 1f) {
                     val completion = animOnComplete
                     animOnComplete = null
@@ -274,6 +283,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         snapshot: Bitmap,
         forward: Boolean,
         touchY: Float,
+        originY: Float,
         presented: () -> Unit,
         unavailable: () -> Unit,
     ) {
@@ -301,6 +311,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 handler.post {
                     if (curlGeneration != gen) return@post
                     previousFrameNs = 0L
+                    origin = originY
+                    finger = touchY
+                    bendSpeed = 0f
                     frameBudgetNs = budget
                     frames = 0
                     missed = 0
@@ -337,7 +350,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     fun updateCurlProgress(progress: Float, touchYFraction: Float = renderTouchY) {
         if (!isCurling) return
         targetInteractiveProgress = progress.coerceIn(0.003f, 0.985f)
-        renderTouchY = touchYFraction.coerceIn(0.15f, 0.85f)
+        renderTouchY = touchYFraction.coerceIn(0f, 1f)
         val handler = glHandler ?: return
         handler.removeCallbacks(ensureVsyncRunnable)
         handler.post(ensureVsyncRunnable)
@@ -371,6 +384,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             animStartProgress = renderProgress
             val distance = abs(target - animStartProgress)
             val durationMs = settleMillis(distance, if (completeTurn) velocity else -velocity, animatedTap)
+            val toward = if (completeTurn) velocity else -velocity
+            tangent = if (animatedTap) 1.4f else toward * durationMs / (1000f * distance.coerceAtLeast(.001f))
             animTargetProgress = target
             animStartTimeNs = 0L
             animDurationNs = durationMs * 1_000_000L
@@ -553,6 +568,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             paperLoc = GLES20.glGetUniformLocation(shaderProgram, "uPaperColor")
             aspectLoc = GLES20.glGetUniformLocation(shaderProgram, "uAspect")
             pixelLoc = GLES20.glGetUniformLocation(shaderProgram, "uPixelX")
+            radiusLoc = GLES20.glGetUniformLocation(shaderProgram, "uRadius")
+            slopeLoc = GLES20.glGetUniformLocation(shaderProgram, "uSlope")
             touchYLoc = GLES20.glGetUniformLocation(shaderProgram, "uTouchY")
 
             val texIds = IntArray(1)
@@ -618,6 +635,11 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         }
     }
 
+    private fun trackBend(previous: Float, seconds: Float) {
+        val speed = (abs(renderProgress - previous) / seconds).coerceAtMost(8f)
+        bendSpeed += (speed - bendSpeed) * (1f - kotlin.math.exp(-seconds / .055f))
+    }
+
     private fun drawGlFrame() {
         if (!surfaceReady || eglDisplay === EGL14.EGL_NO_DISPLAY || eglSurface === EGL14.EGL_NO_SURFACE) {
             return
@@ -634,7 +656,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         GLES20.glUseProgram(shaderProgram)
 
         val p = renderProgress.coerceIn(0f, 1f)
-        val cylAxis = computePageCurlCylinderAxis(p)
+        val radius = curlRadius(bendSpeed)
+        val cylAxis = computePageCurlCylinderAxis(p, radius)
         val aspect = surfaceWidth.toFloat() / surfaceHeight.coerceAtLeast(1).toFloat()
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -643,13 +666,15 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         GLES20.glUniform1f(progLoc, p)
         GLES20.glUniform1f(dirLoc, renderDirection)
         GLES20.glUniform1f(cylLoc, cylAxis)
+        GLES20.glUniform1f(radiusLoc, radius)
+        GLES20.glUniform1f(slopeLoc, foldSlope(p, origin, finger, aspect))
         GLES20.glUniform1f(pixelLoc, 1f / surfaceWidth.coerceAtLeast(1))
         GLES20.glUniform3f(paperLoc, paperColorR, paperColorG, paperColorB)
         if (aspectLoc >= 0) {
             GLES20.glUniform1f(aspectLoc, aspect)
         }
         if (touchYLoc >= 0) {
-            GLES20.glUniform1f(touchYLoc, renderTouchY)
+            GLES20.glUniform1f(touchYLoc, finger)
         }
 
         quadBuffer.position(0)
@@ -785,7 +810,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             varying vec2 vUv;
 
             const float PI = 3.14159265;
-            const float R = 0.115;
+            uniform float uRadius;
+            uniform float uSlope;
             const vec3 SHADOW_RGB = vec3(0.0627, 0.1020, 0.0824);
 
             vec2 mapUv(float localS, float y) {
@@ -806,12 +832,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     return;
                 }
                 float lx = (uDirection > 0.0) ? vUv.x : (1.0 - vUv.x);
-                // Organic diagonal paper taper driven by vertical touch/drag origin
-                float dragBias = clamp((uTouchY - 0.5) * 2.2, -1.0, 1.0);
-                float baseTilt = mix(0.28, dragBias, smoothstep(0.04, 0.20, abs(dragBias)));
-                float tiltMag = 0.068 * clamp(uAspect / 0.56, 0.75, 1.35);
-                float tilt = -baseTilt * tiltMag * (vUv.y - 0.5) * sin(uProgress * PI);
-                float cylX = uCylinderX + tilt;
+                float R = uRadius;
+                float anchor = mix(uTouchY, 0.5, smoothstep(0.08, 0.65, uProgress));
+                float cylX = uCylinderX + uSlope * (vUv.y - anchor);
 
                 // Exact C1-continuous rightmost physical boundary of the curled paper sheet
                 float halfPiArc = 0.5 * PI * R;
