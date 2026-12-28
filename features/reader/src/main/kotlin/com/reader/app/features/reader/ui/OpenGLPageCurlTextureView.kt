@@ -170,7 +170,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         onGlVsyncFrame(frameTimeNanos)
     }
 
+    private val wakePending = java.util.concurrent.atomic.AtomicBoolean()
     private val ensureVsyncRunnable = Runnable {
+        wakePending.set(false)
         if (renderMode == CurlRenderMode.INTERACTIVE) {
             scheduleVsyncOnGlThread()
         }
@@ -318,7 +320,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     frames = 0
                     missed = 0
                     tracing = Log.isLoggable(TAG, Log.DEBUG)
-                    uploadSnapshotOnGlThread(snapshot, false)
+                    uploadSnapshotOnGlThread(snapshot)
                     if (hasUploadedTexture) {
                         textureUpdated = { if (gen == curlGeneration) presented() }
                         drawGlFrame()
@@ -352,8 +354,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         targetInteractiveProgress = progress.coerceIn(0.003f, 0.985f)
         renderTouchY = touchYFraction.coerceIn(0f, 1f)
         val handler = glHandler ?: return
-        handler.removeCallbacks(ensureVsyncRunnable)
-        handler.post(ensureVsyncRunnable)
+        if (wakePending.compareAndSet(false, true) && !handler.post(ensureVsyncRunnable)) {
+            wakePending.set(false)
+        }
     }
 
     fun settleInteractiveCurl(
@@ -446,6 +449,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
         ++curlGeneration
+        wakePending.set(false)
         cancelPendingGlAction()
         surfaceReady = false
         isCurling = false
@@ -609,7 +613,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         }
     }
 
-    private fun uploadSnapshotOnGlThread(bitmap: Bitmap, recycleAfterUpload: Boolean) {
+    private fun uploadSnapshotOnGlThread(bitmap: Bitmap) {
         hasUploadedTexture = false
         if (bitmap.isRecycled || pageTextureId == 0) return
         try {
@@ -628,10 +632,6 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         } catch (t: Throwable) {
             Log.w(TAG, "Unable to upload page snapshot texture", t)
             hasUploadedTexture = false
-        } finally {
-            if (recycleAfterUpload && !bitmap.isRecycled) {
-                bitmap.recycle()
-            }
         }
     }
 
@@ -645,11 +645,9 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             return
         }
         GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-        GLES20.glClearColor(0f, 0f, 0f, 0f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-
+        // The full-screen quad writes every pixel, including the transparent region.
         if (!hasUploadedTexture || shaderProgram == 0) {
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            clearGlBufferOnGlThread()
             return
         }
 

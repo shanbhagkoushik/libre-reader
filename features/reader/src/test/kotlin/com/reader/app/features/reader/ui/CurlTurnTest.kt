@@ -68,6 +68,23 @@ class CurlTurnTest {
         }
     }
 
+    @Test
+    fun followUpSwipeDuringCaptureRunsOnceAfterClear() {
+        assertEquals(1, followUpTurn(400f, -190f, 20f, 1000f, 10f, 180))
+        assertEquals(-1, followUpTurn(800f, 75f, 5f, 1000f, 10f, 80))
+        assertEquals(0, followUpTurn(800f, 75f, 120f, 1000f, 10f, 80))
+        assertEquals(0, followUpTurn(500f, 2f, 1f, 1000f, 10f, 80))
+        val turn = CurlTurn(1, false)
+        turn.queueNext(1, 0f, true)
+        turn.queueNext(-1, 0f, true)
+        show(turn)
+        turn.destinationPresented()
+        turn.settled()
+        turn.cleared()
+        assertEquals(1, turn.takeNext())
+        assertNull(turn.takeNext())
+    }
+
     private fun show(turn: CurlTurn) {
         assertEquals(Action.SHOW, turn.captured())
         assertEquals(Phase.FIRST_FRAME, turn.phase)

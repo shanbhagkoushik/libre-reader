@@ -13,8 +13,11 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
     var playFullAnimation = !interactive
         private set
 
-    fun queueNext(delta: Int, progress: Float) {
-        if (phase == Phase.SETTLING && progress >= 0.65f) queuedDelta = delta
+    fun queueNext(delta: Int, progress: Float, explicitGesture: Boolean = false) {
+        // Buffer one intentional follow-up, even while capture or rendering is slow.
+        if (decision == true && !surfaceLost && phase != Phase.DONE && queuedDelta == null &&
+            (explicitGesture || (phase == Phase.SETTLING && progress >= 0.65f))
+        ) queuedDelta = delta
     }
 
     fun takeNext(): Int? {
@@ -76,7 +79,12 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
         enter(Phase.DONE, Action.FINISH)
     }
 
-    fun renderFailed(): Action = when {
+    fun renderFailed(): Action {
+        queuedDelta = null
+        return failureAction()
+    }
+
+    private fun failureAction(): Action = when {
         phase != Phase.DESTINATION && phase != Phase.RESTORING -> Action.NONE
         surfaceLost -> enter(Phase.DONE, Action.FINISH)
         else -> enter(Phase.CLEARING, Action.CLEAR)
@@ -131,4 +139,18 @@ internal fun foldSlope(progress: Float, origin: Float, finger: Float, aspect: Fl
 internal fun settleFraction(t: Float, tangent: Float): Float {
     val remaining = 1f - t
     return t * t * (3f - 2f * t) + tangent.coerceIn(0f, 3f) * t * remaining * remaining
+}
+
+internal fun followUpTurn(x: Float, dx: Float, dy: Float, width: Float, slop: Float, ms: Long): Int {
+    val travel = kotlin.math.abs(dx)
+    if (travel < slop && kotlin.math.abs(dy) < slop && ms < 450) {
+        return when {
+            x < width * .30f -> -1
+            x > width * .70f -> 1
+            else -> 0
+        }
+    }
+    if (travel <= slop || travel < kotlin.math.abs(dy) * 1.2f) return 0
+    if (travel < width * .12f && (travel < width * .04f || travel * 1000 / ms.coerceAtLeast(1) < 380f)) return 0
+    return if (dx < 0) 1 else -1
 }

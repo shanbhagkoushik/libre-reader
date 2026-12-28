@@ -1388,6 +1388,9 @@ open class ReaderPageCurlHost(
     private var downY = 0f
     private var lastMoveX = 0f
     private var lastMoveY = 0f
+    private var followingGesture = false
+    private var followX = 0f
+    private var followY = 0f
     private var downTimeMs = 0L
     private var multiTouchSeen = false
     private var isPanningZoom = false
@@ -1545,31 +1548,27 @@ open class ReaderPageCurlHost(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (isCaptureInFlight && !isInteractiveCurlDragging) {
-            return true
-        }
-        if (turn != null && !isInteractiveCurlDragging) {
-            if (zoomScale <= 1.04f && turnMode != "Scroll") {
-                val w = width.coerceAtLeast(1).toFloat()
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = event.x
-                        downY = event.y
-                        downTimeMs = SystemClock.uptimeMillis()
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val elapsed = SystemClock.uptimeMillis() - downTimeMs
-                        if (abs(event.x - downX) < touchSlop &&
-                            abs(event.y - downY) < touchSlop &&
-                            elapsed < ViewConfiguration.getLongPressTimeout()
-                        ) {
-                            currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-                            when {
-                                event.x < w * 0.30f && canTurn(-1) -> turn?.queueNext(-1, curlView.currentProgress)
-                                event.x > w * 0.70f && canTurn(1) -> turn?.queueNext(1, curlView.currentProgress)
-                            }
+        // A second gesture can span the previous turn's clear callback.
+        if (turn != null && !isInteractiveCurlDragging || followingGesture) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    followingGesture = true
+                    followX = event.x
+                    followY = event.y
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> followingGesture = false
+                MotionEvent.ACTION_UP -> {
+                    if (followingGesture && zoomScale <= 1.04f && turnMode == "Flip" && !hasFloatingOverlay) {
+                        val delta = followUpTurn(event.x, event.x - followX, event.y - followY,
+                            width.coerceAtLeast(1).toFloat(), touchSlop.toFloat(), event.eventTime - event.downTime)
+                        if (delta != 0) {
+                            val active = turn
+                            currentTouchYFraction = (event.y / height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            if (active == null) triggerAnimatedTurn(delta)
+                            else active.queueNext(delta, curlView.currentProgress, explicitGesture = true)
                         }
                     }
+                    followingGesture = false
                 }
             }
             return true
@@ -1901,7 +1900,7 @@ open class ReaderPageCurlHost(
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
         isInteractiveCurlDragging = false
         if (next != null) postOnAnimation {
-            if (isAttachedToWindow && turn == null) triggerAnimatedTurn(next)
+            if (isAttachedToWindow && turn == null && turnMode == "Flip" && !hasFloatingOverlay) triggerAnimatedTurn(next)
         }
     }
 
@@ -2086,6 +2085,8 @@ open class ReaderPageCurlHost(
         return bitmap
     }
 
+    private val captureRect = Rect()
+
     private fun captureReaderAsync(onCaptured: (Bitmap) -> Unit) {
         val bitmap = obtainSnapshotBitmap()
         val window = context.findActivity()?.window
@@ -2105,7 +2106,7 @@ open class ReaderPageCurlHost(
             val top = locationInWindow[1].coerceIn(0, decorH)
             val right = (locationInWindow[0] + width).coerceIn(left, decorW)
             val bottom = (locationInWindow[1] + height).coerceIn(top, decorH)
-            val srcRect = Rect(left, top, right, bottom)
+            val srcRect = captureRect.apply { set(left, top, right, bottom) }
             if (!srcRect.isEmpty) {
                 try {
                     PixelCopy.request(
@@ -2135,6 +2136,7 @@ open class ReaderPageCurlHost(
         stopFeedback(false)
         mainHandler.removeCallbacksAndMessages(null)
         turn = null
+        followingGesture = false
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
         isInteractiveCurlDragging = false
         zoomAnimator?.cancel()
