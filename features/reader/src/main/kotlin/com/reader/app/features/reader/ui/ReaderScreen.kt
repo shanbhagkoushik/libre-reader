@@ -1323,7 +1323,7 @@ private fun EpubReader(
             host.onZoomChangedCallback = onZoomChanged
             host.setThemeColors(
                 backgroundArgb = palette.pageBackground.toArgb(),
-                paperSurfaceArgb = palette.surface.toArgb(),
+                paperSurfaceArgb = palette.pageBackground.toArgb(),
             )
             host.applyZoomCommand(zoomCommandScale, zoomCommandToken)
 
@@ -1367,7 +1367,47 @@ open class ReaderPageCurlHost(
 
     var hasFloatingOverlay: Boolean = false
 
-    private val curlView = OpenGLPageCurlTextureView(context)
+    private var curlView = OpenGLPageCurlTextureView(context)
+    private var spare: OpenGLPageCurlTextureView? = null
+    private var outgoing: CurlTurn? = null
+    private var paperSurface = Color.WHITE
+    private var previousRate: Float? = null
+    private var requestedRate = 0f
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateRefreshRate()
+    }
+
+    private fun updateRefreshRate() {
+        if (!isAttachedToWindow) return
+        val window = context.findActivity()?.window ?: return
+        val attrs = window.attributes
+        if (turnMode == "Flip" && previousRate == null) {
+            val screen = display ?: return
+            val mode = screen.mode
+            val hz = screen.supportedModes.filter {
+                it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight
+            }.maxOfOrNull { it.refreshRate } ?: return
+            if (hz <= 60f || attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate != 0f) return
+            previousRate = attrs.preferredRefreshRate
+            requestedRate = hz
+            attrs.preferredRefreshRate = hz
+            window.attributes = attrs
+        } else if (turnMode != "Flip") restoreRate()
+    }
+
+    private fun restoreRate() {
+        val rate = previousRate ?: return
+        previousRate = null
+        val window = context.findActivity()?.window ?: return
+        val attrs = window.attributes
+        if (attrs.preferredRefreshRate == requestedRate) {
+            attrs.preferredRefreshRate = rate
+            window.attributes = attrs
+        }
+    }
+
     private var turnMode: String = normalizeMode(initialMode)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1388,6 +1428,9 @@ open class ReaderPageCurlHost(
     private var downY = 0f
     private var lastMoveX = 0f
     private var lastMoveY = 0f
+    private var followingGesture = false
+    private var followX = 0f
+    private var followY = 0f
     private var downTimeMs = 0L
     private var multiTouchSeen = false
     private var isPanningZoom = false
@@ -1423,7 +1466,18 @@ open class ReaderPageCurlHost(
         motion = null
     }
     private val isCaptureInFlight get() = turn?.phase == CurlTurn.Phase.CAPTURING
+    private var fingerX = 0f
     private var lastInteractiveProgress = 0f
+    private var dragSpeed = 0f
+    private var lastSampleMs = 0L
+    private val lowMemory = context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
+
+    private fun sampleDrag(progress: Float, time: Long) {
+        dragSpeed = smoothVelocity(dragSpeed, progress - lastInteractiveProgress, time - lastSampleMs)
+        lastSampleMs = time
+        lastInteractiveProgress = progress
+    }
+
     private var currentTouchYFraction = 0.58f
     private var activeSlideDelta = 0
     private var lastSlideDx = 0f
@@ -1502,11 +1556,15 @@ open class ReaderPageCurlHost(
     fun setThemeColors(backgroundArgb: Int, paperSurfaceArgb: Int) {
         backgroundColorArgb = backgroundArgb
         setBackgroundColor(backgroundArgb)
+        paperSurface = paperSurfaceArgb
         curlView.setPaperSurfaceColor(paperSurfaceArgb)
+        spare?.setPaperSurfaceColor(paperSurfaceArgb)
     }
 
     fun updateMode(mode: String) {
+        if (turnMode == normalizeMode(mode)) return
         turnMode = normalizeMode(mode)
+        updateRefreshRate()
     }
 
     fun applyZoomCommand(targetScale: Float, token: Int) {
@@ -1535,31 +1593,32 @@ open class ReaderPageCurlHost(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (isCaptureInFlight && !isInteractiveCurlDragging) {
-            return true
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && turn?.canOverlap == true &&
+            !hasFloatingOverlay && turnMode == "Flip" && outgoing == null && turn?.hasNext == false
+        ) {
+            handOffSheet(checkNotNull(turn))
         }
-        if (turn != null && !isInteractiveCurlDragging) {
-            if (zoomScale <= 1.04f && turnMode != "Scroll") {
-                val w = width.coerceAtLeast(1).toFloat()
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = event.x
-                        downY = event.y
-                        downTimeMs = SystemClock.uptimeMillis()
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val elapsed = SystemClock.uptimeMillis() - downTimeMs
-                        if (abs(event.x - downX) < touchSlop &&
-                            abs(event.y - downY) < touchSlop &&
-                            elapsed < ViewConfiguration.getLongPressTimeout()
-                        ) {
-                            currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
-                            when {
-                                event.x < w * 0.30f && canTurn(-1) -> turn?.queueNext(-1, curlView.currentProgress)
-                                event.x > w * 0.70f && canTurn(1) -> turn?.queueNext(1, curlView.currentProgress)
-                            }
+        // A second gesture can span the previous turn's clear callback.
+        if (turn != null && !isInteractiveCurlDragging || followingGesture) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    followingGesture = true
+                    followX = event.x
+                    followY = event.y
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> followingGesture = false
+                MotionEvent.ACTION_UP -> {
+                    if (followingGesture && zoomScale <= 1.04f && turnMode == "Flip" && !hasFloatingOverlay) {
+                        val delta = followUpTurn(event.x, event.x - followX, event.y - followY,
+                            width.coerceAtLeast(1).toFloat(), touchSlop.toFloat(), event.eventTime - event.downTime)
+                        if (delta != 0) {
+                            val active = turn
+                            currentTouchYFraction = (event.y / height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            if (active == null) triggerAnimatedTurn(delta)
+                            else active.queueNext(delta, curlView.currentProgress, explicitGesture = true)
                         }
                     }
+                    followingGesture = false
                 }
             }
             return true
@@ -1575,7 +1634,7 @@ open class ReaderPageCurlHost(
                 lastMoveX = event.x
                 lastMoveY = event.y
                 downTimeMs = SystemClock.uptimeMillis()
-                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                 multiTouchSeen = false
                 isPanningZoom = false
                 isBlockingVerticalScroll = false
@@ -1583,6 +1642,8 @@ open class ReaderPageCurlHost(
                 isSlideDragging = false
                 isInteractiveCurlDragging = false
                 lastInteractiveProgress = 0f
+                lastSampleMs = event.eventTime
+                dragSpeed = 0f
                 activeSlideDelta = 0
                 lastSlideDx = 0f
                 super.dispatchTouchEvent(event)
@@ -1646,10 +1707,11 @@ open class ReaderPageCurlHost(
                         val signedDrag = if (turn?.delta == 1) (downX - event.x) else (event.x - downX)
                         val effectiveDrag = (signedDrag - touchSlop).coerceAtLeast(0f)
                         val p = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
-                        lastInteractiveProgress = p
-                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                        fingerX = event.x
+                        sampleDrag(p, event.eventTime)
+                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                         if (turn?.phase == CurlTurn.Phase.DRAGGING) {
-                            curlView.updateCurlProgress(p, currentTouchYFraction)
+                            curlView.updateCurlProgress(p, currentTouchYFraction, fingerX / w)
                         }
                         return true
                     }
@@ -1679,8 +1741,9 @@ open class ReaderPageCurlHost(
                                 isInteractiveCurlDragging = true
                                 val w = width.coerceAtLeast(1).toFloat()
                                 val effectiveDrag = (abs(totalDx) - touchSlop).coerceAtLeast(0f)
-                                lastInteractiveProgress = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
-                                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                                sampleDrag((effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f), event.eventTime)
+                                currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                                fingerX = event.x
                                 startCurl(delta, interactive = true)
                                 return true
                             }
@@ -1725,7 +1788,8 @@ open class ReaderPageCurlHost(
                     val flickSpeedPxPerSec = abs(dx) * 1000f / elapsed.toFloat()
                     val shouldComplete = !canceled &&
                         (lastInteractiveProgress >= 0.14f || (lastInteractiveProgress >= 0.03f && flickSpeedPxPerSec > 380f))
-                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                    sampleDrag(lastInteractiveProgress, event.eventTime)
                     releaseCurl(shouldComplete)
                     return true
                 }
@@ -1768,7 +1832,7 @@ open class ReaderPageCurlHost(
                 if (isHorizontalSwipe) {
                     isHorizontalSwipe = false
                     if (!canceled && zoomScale <= 1.03f && turnMode != "Scroll") {
-                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                        currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                         triggerAnimatedTurn(if (dx < 0f) 1 else -1)
                     }
                     return true
@@ -1795,7 +1859,7 @@ open class ReaderPageCurlHost(
                     abs(dy) < touchSlop &&
                     elapsed < ViewConfiguration.getLongPressTimeout()
                 ) {
-                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                    currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                     when {
                         event.x < w * 0.30f -> {
                             cancelChildTouch(event)
@@ -1818,8 +1882,41 @@ open class ReaderPageCurlHost(
         return super.dispatchTouchEvent(event)
     }
 
-    private fun startCurl(delta: Int, interactive: Boolean) {
+    // The destination is already live under the committed sheet. Keep its
+    // texture above the new page until its own final buffer has cleared.
+    private fun handOffSheet(current: CurlTurn) {
+        check(current.canOverlap && outgoing == null)
+        val old = curlView
+        val next = spare ?: OpenGLPageCurlTextureView(context).also {
+            it.setPaperSurfaceColor(paperSurface)
+            addView(it, 1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+        bringChildToFront(old)
+        stopFeedback(true)
+        outgoing = current
+        spare = old
+        curlView = next
+        turn = null
+    }
+
+    private fun outgoingDone(current: CurlTurn) {
+        if (outgoing !== current) return
+        outgoing = null
+        turn?.let { startBufferedTurn(it) }
+    }
+
+    private fun startBufferedTurn(current: CurlTurn) {
+        if (turn !== current || outgoing != null || !current.canOverlap || !current.hasNext ||
+            !isAttachedToWindow || hasFloatingOverlay || turnMode != "Flip") return
+        val delta = current.takeNext() ?: return
+        if (!canTurn(delta)) return
+        handOffSheet(current)
+        startCurl(delta, interactive = false, previous = current)
+    }
+
+    private fun startCurl(delta: Int, interactive: Boolean, previous: CurlTurn? = null) {
         val current = CurlTurn(delta, interactive)
+        previous?.transferPending(current)
         turn = current
         captureReaderAsync { snapshot ->
             if (turn !== current || !isAttachedToWindow) return@captureReaderAsync
@@ -1838,10 +1935,15 @@ open class ReaderPageCurlHost(
             CurlTurn.Action.NONE -> Unit
             CurlTurn.Action.SHOW -> curlView.showSnapshot(
                 checkNotNull(snapshot), current.delta > 0, currentTouchYFraction,
+                originX = if (current.interactive) downX / width.coerceAtLeast(1) else if (current.delta > 0) 1f else 0f,
+                originY = if (current.interactive) (downY / height.coerceAtLeast(1)).coerceIn(0f, 1f) else currentTouchYFraction,
                 presented = {
                     afterPresentation(current) { dispatchCurl(current, current.firstFramePresented()) }
                 },
-                unavailable = { dispatchCurl(current, current.unavailable()) },
+                unavailable = {
+                    if (outgoing === current) outgoingDone(current)
+                    else dispatchCurl(current, current.unavailable())
+                },
             )
             CurlTurn.Action.ADVANCE, CurlTurn.Action.RESTORE -> {
                 val restoring = action == CurlTurn.Action.RESTORE
@@ -1856,16 +1958,26 @@ open class ReaderPageCurlHost(
             }
             CurlTurn.Action.DRAG -> {
                 startFeedback(current.delta, fold = true)
-                curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction)
+                curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction, fingerX / width.coerceAtLeast(1))
             }
             CurlTurn.Action.COMPLETE, CurlTurn.Action.CANCEL -> {
                 val complete = action == CurlTurn.Action.COMPLETE
                 if (complete && motion == null) startFeedback(current.delta, fold = true)
                 if (!complete) stopFeedback(false)
-                curlView.settleInteractiveCurl(action == CurlTurn.Action.COMPLETE, current.playFullAnimation) {
-                    stopFeedback(complete)
-                    dispatchCurl(current, current.settled())
+                val layer = curlView
+                layer.settleInteractiveCurl(complete, !current.interactive, if (current.interactive) dragSpeed else 0f) {
+                    if (outgoing === current) {
+                        current.settled()
+                        layer.clearOverlay {
+                            current.cleared()
+                            outgoingDone(current)
+                        }
+                    } else if (turn === current) {
+                        stopFeedback(complete)
+                        dispatchCurl(current, current.settled())
+                    }
                 }
+                if (complete) startBufferedTurn(current)
             }
             CurlTurn.Action.CLEAR -> curlView.clearOverlay {
                 afterPresentation(current) { dispatchCurl(current, current.cleared()) }
@@ -1882,12 +1994,15 @@ open class ReaderPageCurlHost(
 
     private fun finishCurl() {
         stopFeedback(false)
-        val next = turn?.takeNext()
+        val previous = turn
+        val next = previous?.takeIf { it.phase == CurlTurn.Phase.DONE }?.takeNext()
         turn = null
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
         isInteractiveCurlDragging = false
         if (next != null) postOnAnimation {
-            if (isAttachedToWindow && turn == null) triggerAnimatedTurn(next)
+            if (isAttachedToWindow && turn == null && turnMode == "Flip" && !hasFloatingOverlay && canTurn(next)) {
+                startCurl(next, false, previous)
+            }
         }
     }
 
@@ -1902,8 +2017,15 @@ open class ReaderPageCurlHost(
             override fun onPreDraw(): Boolean {
                 val active = turn === current && current.phase == expected
                 if (active && (expected == CurlTurn.Phase.DESTINATION || expected == CurlTurn.Phase.RESTORING) &&
-                    reader is PdfPageView && !reader.hasCurrentBitmap()
-                ) return true // Rendering invalidates the view when the bitmap is installed.
+                    reader is PdfPageView
+                ) {
+                    if (reader.renderFailed) {
+                        viewTreeObserver.removeOnPreDrawListener(this)
+                        post { if (turn === current) dispatchCurl(current, current.renderFailed()) }
+                        return true
+                    }
+                    if (!reader.hasCurrentBitmap()) return true
+                }
                 viewTreeObserver.removeOnPreDrawListener(this)
                 if (active) {
                     if (Build.VERSION.SDK_INT >= 29 && isHardwareAccelerated) {
@@ -2024,9 +2146,7 @@ open class ReaderPageCurlHost(
     private fun obtainSnapshotBitmap(): Bitmap {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        val baseScale = 0.88f
-        val maxEdgeScale = 1800f / max(w, h).toFloat().coerceAtLeast(1f)
-        val captureScale = min(baseScale, maxEdgeScale).coerceIn(0.4f, 1f)
+        val captureScale = snapshotScale(w, h, lowMemory)
         val targetW = (w * captureScale).roundToInt().coerceAtLeast(1)
         val targetH = (h * captureScale).roundToInt().coerceAtLeast(1)
 
@@ -2067,11 +2187,13 @@ open class ReaderPageCurlHost(
         return bitmap
     }
 
+    private val captureRect = Rect()
+
     private fun captureReaderAsync(onCaptured: (Bitmap) -> Unit) {
         val bitmap = obtainSnapshotBitmap()
         val window = context.findActivity()?.window
         val decorView = window?.decorView
-        if (!hasFloatingOverlay &&
+        if (outgoing == null && !hasFloatingOverlay &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             window != null &&
             decorView != null &&
@@ -2086,7 +2208,7 @@ open class ReaderPageCurlHost(
             val top = locationInWindow[1].coerceIn(0, decorH)
             val right = (locationInWindow[0] + width).coerceIn(left, decorW)
             val bottom = (locationInWindow[1] + height).coerceIn(top, decorH)
-            val srcRect = Rect(left, top, right, bottom)
+            val srcRect = captureRect.apply { set(left, top, right, bottom) }
             if (!srcRect.isEmpty) {
                 try {
                     PixelCopy.request(
@@ -2094,7 +2216,8 @@ open class ReaderPageCurlHost(
                         srcRect,
                         bitmap,
                         { copyResult ->
-                            if (copyResult == PixelCopy.SUCCESS && !bitmap.isRecycled) {
+                            if (!isAttachedToWindow || bitmap !== snapshotBitmap || bitmap.isRecycled) return@request
+                            if (copyResult == PixelCopy.SUCCESS) {
                                 onCaptured(bitmap)
                             } else {
                                 onCaptured(captureReaderSoftware(bitmap))
@@ -2112,22 +2235,20 @@ open class ReaderPageCurlHost(
     }
 
     override fun onDetachedFromWindow() {
+        restoreRate()
+        outgoing = null
         stopFeedback(false)
         mainHandler.removeCallbacksAndMessages(null)
         turn = null
+        followingGesture = false
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
         isInteractiveCurlDragging = false
         zoomAnimator?.cancel()
         zoomAnimator = null
-        val bmp = snapshotBitmap
+        // PixelCopy may still own the target until its callback returns.
         snapshotBitmap = null
         snapshotCanvas = null
         super.onDetachedFromWindow()
-        if (bmp != null) {
-            synchronized(bmp) {
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-        }
     }
 
     private fun normalizeMode(raw: String): String = when (raw) {
@@ -3213,7 +3334,7 @@ private fun PdfReader(
             view.updateMode(pageTurn)
             view.setThemeColors(
                 backgroundArgb = palette.pageBackground.toArgb(),
-                paperSurfaceArgb = palette.surface.toArgb(),
+                paperSurfaceArgb = palette.pageBackground.toArgb(),
             )
             view.applyZoomCommand(zoomCommandScale, zoomCommandToken)
             pageView.setPageBackgroundColor(palette.pageBackground.toArgb(), palette.outline.toArgb())
@@ -3232,7 +3353,7 @@ private class PdfPageView(context: Context) : View(context) {
     @Volatile
     private var bitmap: Bitmap? = null
     private var pageIndex = 0
-    private var renderGeneration = 0
+    @Volatile private var renderGeneration = 0
     private var bgColor: Int = Color.parseColor("#F7F2E7")
     private var borderColor: Int = Color.parseColor("#C9CEBF")
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -3241,24 +3362,24 @@ private class PdfPageView(context: Context) : View(context) {
         strokeWidth = resources.displayMetrics.density
     }
     private val destRect = RectF()
-    private val pageCache = object : LruCache<String, Bitmap>(3) {
-        override fun entryRemoved(
-            evicted: Boolean,
-            key: String,
-            oldValue: Bitmap,
-            newValue: Bitmap?,
-        ) {
-            if (oldValue !== bitmap && oldValue !== newValue && !oldValue.isRecycled) {
-                oldValue.recycle()
-            }
-        }
-    }
+    // Eviction only drops the cache reference. A posted frame may still own the bitmap.
+    private val pageCache = LruCache<String, Bitmap>(3)
+    private var pendingJump: Int? = null
+    private var displayedPage = -1
+    private var displayedKey: String? = null
+    var renderFailed = false
+        private set
 
     val pageIndexValue: Int get() = pageIndex
-    fun hasCurrentBitmap(): Boolean {
-        val displayed = bitmap ?: return false
-        return !displayed.isRecycled && pageCache.get(cacheKey(pageIndex, width, height)) === displayed
+    fun hasCurrentBitmap() = bitmap != null && displayedKey == cacheKey(pageIndex, width, height)
+
+    private fun display(page: Int, w: Int, h: Int, image: Bitmap) {
+        displayedPage = page
+        displayedKey = cacheKey(page, w, h)
+        bitmap = image
+        invalidate()
     }
+
     val pageCountValue: Int get() = pageCountCached
     var onPageChanged: (Int) -> Unit = {}
 
@@ -3273,35 +3394,30 @@ private class PdfPageView(context: Context) : View(context) {
 
     fun open(path: String, page: Int) {
         val generation = ++renderGeneration
-        val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         if (renderExecutor.isShutdown) return
         renderExecutor.execute {
-            synchronized(pdfLock) {
-                closePdfLocked()
-                try {
-                    val file = File(path)
-                    if (!file.isFile) return@execute
-                    descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                    renderer = PdfRenderer(descriptor!!)
-                    pageCountCached = renderer!!.pageCount
-                    if (pageCountCached <= 0) return@execute
-                    val clampedPage = page.coerceIn(0, pageCountCached - 1)
-                    val rendered = renderPageLocked(clampedPage, wHint, hHint)
-                    post {
-                        if (generation != renderGeneration) return@post
-                        pageIndex = clampedPage
-                        if (rendered != null) {
-                            bitmap = rendered
-                            invalidate()
-                        }
-                        onPageChanged(pageIndex)
-                        prefetchNeighbors(pageIndex, wHint, hHint, generation)
-                    }
-                } catch (e: Exception) {
-                    Log.w("PdfReader", "Unable to open PDF at $path", e)
-                    post { invalidate() }
+            val count = try {
+                synchronized(pdfLock) {
+                    closePdfLocked()
+                    val fd = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+                    descriptor = fd
+                    PdfRenderer(fd).also { renderer = it }.pageCount
                 }
+            } catch (e: Exception) {
+                Log.w("PdfReader", "Unable to open PDF", e)
+                0
+            }
+            post {
+                if (generation != renderGeneration) return@post
+                if (count <= 0) {
+                    android.widget.Toast.makeText(context, "Could not open PDF", android.widget.Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                // Publish count and chosen page together, after layout and any early jump.
+                pageCountCached = count
+                val target = pendingJump?.takeIf { it in 0 until count } ?: page.coerceIn(0, count - 1)
+                pendingJump = null
+                turnTo(target)
             }
         }
     }
@@ -3309,7 +3425,7 @@ private class PdfPageView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0 && pageCountCached > 0 && (w != oldw || h != oldh)) {
-            requestAsyncPageRender(pageIndex, notifyChange = false)
+            requestAsyncPageRender(pageIndex)
         }
     }
 
@@ -3342,38 +3458,51 @@ private class PdfPageView(context: Context) : View(context) {
 
     fun turnTo(next: Int) {
         val count = pageCountCached
+        if (count == 0) {
+            pendingJump = next
+            return
+        }
         if (next !in 0 until count) return
+        renderFailed = false
         pageIndex = next
         val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val cached = synchronized(pdfLock) { pageCache.get(cacheKey(next, wHint, hHint)) }
+        val cached = pageCache.get(cacheKey(next, wHint, hHint))
         if (cached != null && !cached.isRecycled) {
-            bitmap = cached
-            invalidate()
+            ++renderGeneration
+            display(next, wHint, hHint, cached)
             onPageChanged(pageIndex)
             prefetchNeighbors(next, wHint, hHint, renderGeneration)
             return
         }
         onPageChanged(pageIndex)
-        requestAsyncPageRender(next, notifyChange = false)
+        requestAsyncPageRender(next)
     }
 
-    private fun requestAsyncPageRender(targetPage: Int, notifyChange: Boolean) {
+    private fun requestAsyncPageRender(targetPage: Int) {
+        renderFailed = false
         val generation = ++renderGeneration
         val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         if (renderExecutor.isShutdown) return
         renderExecutor.execute {
+            if (generation != renderGeneration) return@execute
             val rendered = synchronized(pdfLock) {
                 renderPageLocked(targetPage, wHint, hHint)
             }
             post {
                 if (generation != renderGeneration || targetPage != pageIndex) return@post
-                if (rendered != null) {
-                    bitmap = rendered
+                if (rendered == null) {
+                    renderFailed = true
+                    if (displayedPage >= 0) {
+                        pageIndex = displayedPage
+                        onPageChanged(pageIndex)
+                    }
+                    android.widget.Toast.makeText(context, "Could not render PDF page", android.widget.Toast.LENGTH_SHORT).show()
                     invalidate()
+                    return@post
                 }
-                if (notifyChange) onPageChanged(pageIndex)
+                display(targetPage, wHint, hHint, rendered)
                 prefetchNeighbors(targetPage, wHint, hHint, generation)
             }
         }
@@ -3400,7 +3529,14 @@ private class PdfPageView(context: Context) : View(context) {
 
     private fun cacheKey(page: Int, wHint: Int, hHint: Int): String = "$page:${wHint}x$hHint"
 
-    private fun renderPageLocked(targetPage: Int, viewW: Int, viewH: Int): Bitmap? {
+    private fun renderPageLocked(targetPage: Int, viewW: Int, viewH: Int): Bitmap? = try {
+        renderPage(targetPage, viewW, viewH)
+    } catch (e: Exception) {
+        Log.w("PdfReader", "Could not render page $targetPage", e)
+        null
+    }
+
+    private fun renderPage(targetPage: Int, viewW: Int, viewH: Int): Bitmap? {
         val pdfRenderer = renderer ?: return null
         if (targetPage !in 0 until pdfRenderer.pageCount) return null
         val key = cacheKey(targetPage, viewW, viewH)
@@ -3415,7 +3551,7 @@ private class PdfPageView(context: Context) : View(context) {
                 viewH.toFloat() / page.height.coerceAtLeast(1),
             ) * 1.6f
             val maxEdgeScale = 2400f / max(page.width, page.height).coerceAtLeast(1)
-            val renderScale = min(baseScale, maxEdgeScale).coerceAtLeast(1f)
+            val renderScale = min(baseScale.coerceAtLeast(1f), maxEdgeScale)
 
             val targetW = (page.width * renderScale).roundToInt().coerceAtLeast(1)
             val targetH = (page.height * renderScale).roundToInt().coerceAtLeast(1)
@@ -3431,12 +3567,8 @@ private class PdfPageView(context: Context) : View(context) {
     }
 
     private fun closePdfLocked() {
-        val oldBitmap = bitmap
         bitmap = null
         pageCache.evictAll()
-        if (oldBitmap != null && !oldBitmap.isRecycled) {
-            oldBitmap.recycle()
-        }
         pageCountCached = 0
         runCatching { renderer?.close() }
         renderer = null

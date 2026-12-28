@@ -65,7 +65,7 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE genre LIKE :genrePattern ORDER BY sort_title ASC")
     fun getBooksByGenre(genrePattern: String): Flow<List<BookEntity>>
 
-    @Query("SELECT * FROM books WHERE title LIKE :searchPattern OR author LIKE :searchPattern OR genre LIKE :searchPattern ORDER BY last_engaged_date DESC")
+    @Query("SELECT * FROM books WHERE title LIKE :searchPattern OR author LIKE :searchPattern OR genre LIKE :searchPattern OR series_id LIKE :searchPattern OR sequence_display_name LIKE :searchPattern OR epub_id LIKE :searchPattern ORDER BY last_engaged_date DESC")
     fun searchBooks(searchPattern: String): Flow<List<BookEntity>>
 
     @Query("SELECT * FROM books WHERE path != '' ORDER BY sort_title ASC")

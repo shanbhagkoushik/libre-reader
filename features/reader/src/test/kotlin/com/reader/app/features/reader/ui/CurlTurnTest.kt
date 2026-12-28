@@ -9,6 +9,110 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CurlTurnTest {
+    @Test
+    fun lostSurfaceRestoresUncommittedDragOnly() {
+        for (loading in listOf(true, false)) {
+            val turn = CurlTurn(1, true)
+            show(turn)
+            if (loading) {
+                assertEquals(Action.NONE, turn.unavailable())
+                assertEquals(Action.NONE, turn.release(true))
+                assertEquals(Action.RESTORE, turn.destinationPresented())
+            } else {
+                assertEquals(Action.DRAG, turn.destinationPresented())
+                assertEquals(Action.RESTORE, turn.unavailable())
+            }
+            assertEquals(Action.FINISH, turn.restored())
+        }
+        val committed = CurlTurn(1, false)
+        show(committed)
+        committed.destinationPresented()
+        committed.queueNext(1, 0.9f)
+        assertEquals(Action.FINISH, committed.unavailable())
+        assertNull(committed.takeNext())
+    }
+
+    @Test
+    fun failedRenderReleasesOverlayAndIgnoresLatePresentation() {
+        val turn = CurlTurn(1, false)
+        show(turn)
+        assertEquals(Action.CLEAR, turn.renderFailed())
+        assertEquals(Action.NONE, turn.destinationPresented())
+        assertEquals(Action.FINISH, turn.cleared())
+    }
+
+    @Test
+    fun responseTracksTimeAndFlicksSettleFaster() {
+        for (hz in listOf(60, 90, 120)) {
+            var p = 0f
+            repeat(hz / 10) { p += (1f - p) * curlResponse(1f / hz) }
+            assertEquals(curlResponse(0.1f), p, 0.00001f)
+        }
+        assertTrue(settleMillis(.6f, 4f, false) < settleMillis(.6f, 0f, false))
+        assertEquals(1f, snapshotScale(1080, 2400, false), 0f)
+        assertTrue(snapshotScale(1440, 3200, true) <= .5f)
+    }
+
+    @Test
+    fun cornerBendsMirrorAndReleaseNeverOvershoots() {
+        assertTrue(curlRadius(5f) < curlRadius(0f))
+        val fold = SheetFold()
+        for (y in listOf(.02f, .5f, .98f)) for (aspect in listOf(.45f, 1.6f)) {
+            val targetY = .7f * y + .15f
+            fold.solve(.92f, y, .54f, targetY, aspect, .115f, .4f, 1f, 1f)
+            val distance = 2 * (.92f * fold.nx + y / aspect * fold.ny - fold.axis) -
+                PI.toFloat() * fold.radius
+            assertEquals(.54f, .92f - distance * fold.nx, .00001f)
+            assertEquals(targetY, y - distance * fold.ny * aspect, .00001f)
+        }
+        for (hz in listOf(60, 90, 120)) {
+            val spring = PaperSpring()
+            repeat(hz / 10) { spring.advance(1f, 30f, 1f / hz) }
+            assertEquals(.8008517f, spring.position, .00001f)
+        }
+    }
+
+    @Test
+    fun followUpSwipeDuringCaptureRunsOnceAfterClear() {
+        assertEquals(1, followUpTurn(400f, -190f, 20f, 1000f, 10f, 180))
+        assertEquals(-1, followUpTurn(800f, 75f, 5f, 1000f, 10f, 80))
+        assertEquals(0, followUpTurn(800f, 75f, 120f, 1000f, 10f, 80))
+        assertEquals(0, followUpTurn(500f, 2f, 1f, 1000f, 10f, 80))
+        val turn = CurlTurn(1, false)
+        turn.queueNext(1, 0f, true)
+        turn.queueNext(-1, 0f, true)
+        show(turn)
+        turn.destinationPresented()
+        turn.settled()
+        turn.cleared()
+        assertEquals(1, turn.takeNext())
+        assertEquals(-1, turn.takeNext())
+        assertNull(turn.takeNext())
+    }
+
+    @Test
+    fun overlapHandsOffOnlyAfterTheDestinationIsReady() {
+        val first = CurlTurn(1, false)
+        first.queueNext(1, 0f, true)
+        first.queueNext(-1, 0f, true)
+        show(first)
+        assertNull(first.takeNext())
+        assertEquals(Action.COMPLETE, first.destinationPresented())
+        val second = CurlTurn(checkNotNull(first.takeNext()), false)
+        first.transferPending(second)
+        show(second)
+        assertEquals(Action.CLEAR, first.settled())
+        assertEquals(Action.FINISH, first.cleared())
+        assertEquals(Phase.DESTINATION, second.phase)
+        second.destinationPresented()
+        assertEquals(-1, second.takeNext())
+        val cancelled = CurlTurn(1, true)
+        show(cancelled)
+        cancelled.destinationPresented()
+        cancelled.release(false)
+        assertTrue(!cancelled.canOverlap)
+    }
+
     private fun show(turn: CurlTurn) {
         assertEquals(Action.SHOW, turn.captured())
         assertEquals(Phase.FIRST_FRAME, turn.phase)

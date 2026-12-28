@@ -23,6 +23,50 @@ class AppDatabaseMigrationTest {
     )
 
     @Test
+    fun versionThreeSearchUpgradeIndexesExistingRowsAndTracksChanges() {
+        // Schema 3 is not exported. Recreate the pre-index state from the v4 base tables.
+        helper.createDatabase("migration-search", 4).use { db ->
+            for (table in listOf("books", "annotations")) {
+                for (event in listOf("BEFORE_UPDATE", "BEFORE_DELETE", "AFTER_UPDATE", "AFTER_INSERT")) {
+                    db.execSQL("DROP TRIGGER IF EXISTS room_fts_content_sync_${table}_fts_$event")
+                }
+                db.execSQL("DROP TABLE ${table}_fts")
+            }
+            fun insert(table: String, textField: String) {
+                val fields = mutableListOf<String>()
+                val values = mutableListOf<String>()
+                db.query("PRAGMA table_info($table)").use { rows ->
+                    while (rows.moveToNext()) {
+                        val name = rows.getString(1)
+                        fields.add(name)
+                        values.add(when {
+                            name == textField -> "'original'"
+                            name == "asset_id" -> "'book'"
+                            rows.getString(2) == "TEXT" -> "''"
+                            else -> "1"
+                        })
+                    }
+                }
+                db.execSQL("INSERT INTO $table (${fields.joinToString()}) VALUES (${values.joinToString()})")
+            }
+            insert("books", "title")
+            insert("annotations", "selected_text")
+            Migrations.MIGRATION_3_4.migrate(db)
+            for ((table, field) in listOf("annotations" to "selected_text", "books" to "title")) {
+                fun hits(term: String) = db.query(
+                    "SELECT docid FROM ${table}_fts WHERE ${table}_fts MATCH '$term'"
+                ).use { it.count }
+                assertEquals(1, hits("original"))
+                db.execSQL("UPDATE $table SET $field = 'changed'")
+                assertEquals(0, hits("original"))
+                assertEquals(1, hits("changed"))
+                db.execSQL("DELETE FROM $table")
+                assertEquals(0, hits("changed"))
+            }
+        }
+    }
+
+    @Test
     fun migrate4To5ValidatesSchemaAndPreservesExistingBooks() {
         val dbName = "migration-test-v4-to-v5"
 
