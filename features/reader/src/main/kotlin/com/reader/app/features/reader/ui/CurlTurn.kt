@@ -127,18 +127,52 @@ internal fun snapshotScale(w: Int, h: Int, lowMemory: Boolean): Float {
 internal fun curlRadius(speed: Float): Float =
     0.077f + 0.061f / (1f + kotlin.math.abs(speed) * 0.48f)
 
-// The lifted corner leads. The far side stays flat until the bend reaches it.
-internal fun foldSlope(progress: Float, origin: Float, finger: Float, aspect: Float): Float {
-    val p = progress.coerceIn(0f, 1f)
-    val bias = (origin - .5f) * 1.4f + (finger - .5f) * .6f
-    val spread = (1f - kotlin.math.exp(-16f * p)) * (1f - p)
-    return -.32f * bias.coerceIn(-1f, 1f) * spread / aspect.coerceIn(.5f, 1.8f)
+// Coordinates are measured in page widths. The normal points from the
+// fingertip to the grabbed material point. Each transverse strip has its own
+// bend radius and axis, with the central strip constrained by the finger.
+internal class SheetFold {
+    var nx = 1f
+    var ny = 0f
+    var axis = 1f
+    var radius = .115f
+    var curvature = 0f
+    var anchorX = 1f
+    var anchorY = .5f
+
+    fun solve(x: Float, y: Float, fingerX: Float, fingerY: Float, aspect: Float,
+              bend: Float, progress: Float, grip: Float, flex: Float) {
+        anchorX = x
+        anchorY = y / aspect
+        val dx = (x - fingerX).coerceAtLeast(0f)
+        val dy = (y - fingerY) / aspect
+        val distance = kotlin.math.hypot(dx, dy)
+        val angle = kotlin.math.atan2(dy, dx) * grip
+        nx = kotlin.math.cos(angle)
+        ny = kotlin.math.sin(angle)
+        val pi = kotlin.math.PI.toFloat()
+        // The semicircle consumes pi*r of paper. Its remaining flat flap
+        // reflects across the axis, giving the exact inverse pin constraint.
+        val heldRadius = minOf(bend, distance / pi)
+        radius = (bend + (heldRadius - bend) * grip).coerceAtLeast(.00001f)
+        val heldAxis = anchorX * nx + anchorY * ny - (distance + pi * radius) * .5f
+        val freeAxis = computePageCurlCylinderAxis(progress, radius)
+        axis = freeAxis + (heldAxis - freeAxis) * grip
+        val corner = kotlin.math.abs(y - .5f) * 2f
+        curvature = (0.12f + .72f * corner * corner) * flex * (1f - progress)
+    }
 }
 
-// Cubic Hermite with a bounded starting tangent and zero arrival speed.
-internal fun settleFraction(t: Float, tangent: Float): Float {
-    val remaining = 1f - t
-    return t * t * (3f - 2f * t) + tangent.coerceIn(0f, 3f) * t * remaining * remaining
+// Exact critically damped mass-spring solution. Velocity is in page widths/s.
+internal class PaperSpring {
+    var position = 0f
+    var velocity = 0f
+    fun advance(target: Float, frequency: Float, dt: Float) {
+        val displacement = position - target
+        val impulse = velocity + frequency * displacement
+        val decay = kotlin.math.exp(-frequency * dt)
+        position = target + (displacement + impulse * dt) * decay
+        velocity = (velocity - frequency * impulse * dt) * decay
+    }
 }
 
 internal fun followUpTurn(x: Float, dx: Float, dy: Float, width: Float, slop: Float, ms: Long): Int {

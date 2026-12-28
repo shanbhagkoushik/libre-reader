@@ -1426,6 +1426,7 @@ open class ReaderPageCurlHost(
         motion = null
     }
     private val isCaptureInFlight get() = turn?.phase == CurlTurn.Phase.CAPTURING
+    private var fingerX = 0f
     private var lastInteractiveProgress = 0f
     private var dragSpeed = 0f
     private var lastSampleMs = 0L
@@ -1657,10 +1658,11 @@ open class ReaderPageCurlHost(
                         val signedDrag = if (turn?.delta == 1) (downX - event.x) else (event.x - downX)
                         val effectiveDrag = (signedDrag - touchSlop).coerceAtLeast(0f)
                         val p = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
+                        fingerX = event.x
                         sampleDrag(p, event.eventTime)
                         currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                         if (turn?.phase == CurlTurn.Phase.DRAGGING) {
-                            curlView.updateCurlProgress(p, currentTouchYFraction)
+                            curlView.updateCurlProgress(p, currentTouchYFraction, fingerX / w)
                         }
                         return true
                     }
@@ -1692,6 +1694,7 @@ open class ReaderPageCurlHost(
                                 val effectiveDrag = (abs(totalDx) - touchSlop).coerceAtLeast(0f)
                                 sampleDrag((effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f), event.eventTime)
                                 currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                                fingerX = event.x
                                 startCurl(delta, interactive = true)
                                 return true
                             }
@@ -1850,6 +1853,7 @@ open class ReaderPageCurlHost(
             CurlTurn.Action.NONE -> Unit
             CurlTurn.Action.SHOW -> curlView.showSnapshot(
                 checkNotNull(snapshot), current.delta > 0, currentTouchYFraction,
+                originX = if (current.interactive) downX / width.coerceAtLeast(1) else if (current.delta > 0) 1f else 0f,
                 originY = if (current.interactive) (downY / height.coerceAtLeast(1)).coerceIn(0f, 1f) else currentTouchYFraction,
                 presented = {
                     afterPresentation(current) { dispatchCurl(current, current.firstFramePresented()) }
@@ -1869,7 +1873,7 @@ open class ReaderPageCurlHost(
             }
             CurlTurn.Action.DRAG -> {
                 startFeedback(current.delta, fold = true)
-                curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction)
+                curlView.beginDrag(lastInteractiveProgress, currentTouchYFraction, fingerX / width.coerceAtLeast(1))
             }
             CurlTurn.Action.COMPLETE, CurlTurn.Action.CANCEL -> {
                 val complete = action == CurlTurn.Action.COMPLETE

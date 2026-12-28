@@ -103,7 +103,17 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var origin = .5f
     private var finger = .5f
     private var bendSpeed = 0f
-    private var tangent = 0f
+    private val sheet = SheetFold()
+    private val settle = PaperSpring()
+    private val flex = PaperSpring()
+    private var grabX = 1f
+    private var grip = 0f
+    private var startGrip = 0f
+    private var pinX = 1f
+    private var pinY = .5f
+    @Volatile private var pointer = 0L
+    private var normalLoc = -1
+    private var anchorLoc = -1
     private var radiusLoc = -1
     private var slopeLoc = -1
 
@@ -146,7 +156,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var paperLoc = -1
     private var lightLoc = -1
     private var pixelLoc = -1
-    private var touchYLoc = -1
+    private var aspectLoc = -1
 
     private val quadBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(16 * 4)
@@ -234,6 +244,11 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             CurlRenderMode.IDLE -> return
 
             CurlRenderMode.INTERACTIVE -> {
+                val sample = pointer
+                val x = Float.fromBits((sample ushr 32).toInt())
+                pinX = if (renderDirection > 0f) x else 1f - x
+                pinY = Float.fromBits(sample.toInt())
+                grip = 1f
                 val target = targetInteractiveProgress.coerceIn(0f, 1f)
                 val diff = target - renderProgress
                 renderProgress = if (abs(diff) < 0.0015f) {
@@ -243,7 +258,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 }
                 trackBend(previous, seconds)
                 drawGlFrame()
-                if (abs(target - renderProgress) >= .0004f || abs(renderTouchY - finger) > .001f || bendSpeed > .04f) {
+                if (abs(target - renderProgress) >= .0004f || abs(renderTouchY - finger) > .001f || bendSpeed > .04f || abs(flex.velocity) > .01f) {
                     scheduleVsyncOnGlThread()
                 } else previousFrameNs = 0L
             }
@@ -259,7 +274,11 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 } else {
                     (elapsedNs.toFloat() / animDurationNs.toFloat()).coerceIn(0f, 1f)
                 }
-                val eased = settleFraction(rawT, tangent)
+                // Normalize by the actual remaining travel. Keep the finger
+                // pinned until release, then let the free sheet pull it away.
+                settle.advance(1f, 9f, if (elapsedNs == 0L) 0f else interval.toFloat() / animDurationNs)
+                val eased = if (rawT >= 1f) 1f else settle.position.coerceIn(0f, 1f)
+                grip = startGrip * (1f - eased)
                 renderProgress = (animStartProgress + (animTargetProgress - animStartProgress) * eased)
                     .coerceIn(0f, 1f)
                 trackBend(previous, seconds)
@@ -286,6 +305,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         forward: Boolean,
         touchY: Float,
         originY: Float,
+        originX: Float,
         presented: () -> Unit,
         unavailable: () -> Unit,
     ) {
@@ -314,6 +334,12 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     if (curlGeneration != gen) return@post
                     previousFrameNs = 0L
                     origin = originY
+                    grabX = if (forward) originX else 1f - originX
+                    pinX = grabX
+                    pinY = origin
+                    grip = 0f
+                    flex.position = 0f
+                    flex.velocity = 0f
                     finger = touchY
                     bendSpeed = 0f
                     frameBudgetNs = budget
@@ -341,16 +367,19 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         }
     }
 
-    fun beginDrag(progress: Float, touchY: Float) {
+    fun beginDrag(progress: Float, touchY: Float, touchX: Float) {
         val gen = curlGeneration
         glHandler?.post {
             if (gen == curlGeneration) renderMode = CurlRenderMode.INTERACTIVE
         }
-        updateCurlProgress(progress, touchY)
+        updateCurlProgress(progress, touchY, touchX)
     }
 
-    fun updateCurlProgress(progress: Float, touchYFraction: Float = renderTouchY) {
+    fun updateCurlProgress(progress: Float, touchYFraction: Float, touchX: Float) {
         if (!isCurling) return
+        // Publish both axes atomically so the GL thread cannot see a mixed event.
+        pointer = (touchX.coerceIn(0f, 1f).toBits().toLong() shl 32) or
+            touchYFraction.coerceIn(0f, 1f).toBits().toLong()
         targetInteractiveProgress = progress.coerceIn(0.003f, 0.985f)
         renderTouchY = touchYFraction.coerceIn(0f, 1f)
         val handler = glHandler ?: return
@@ -388,7 +417,10 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             val distance = abs(target - animStartProgress)
             val durationMs = settleMillis(distance, if (completeTurn) velocity else -velocity, animatedTap)
             val toward = if (completeTurn) velocity else -velocity
-            tangent = if (animatedTap) 1.4f else toward * durationMs / (1000f * distance.coerceAtLeast(.001f))
+            startGrip = grip
+            settle.position = 0f
+            settle.velocity = if (animatedTap) 1.4f else
+                (toward * durationMs / (1000f * distance.coerceAtLeast(.001f))).coerceIn(0f, 9f)
             animTargetProgress = target
             animStartTimeNs = 0L
             animDurationNs = durationMs * 1_000_000L
@@ -573,8 +605,10 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             lightLoc = GLES20.glGetUniformLocation(shaderProgram, "uLight")
             pixelLoc = GLES20.glGetUniformLocation(shaderProgram, "uPixelX")
             radiusLoc = GLES20.glGetUniformLocation(shaderProgram, "uRadius")
+            normalLoc = GLES20.glGetUniformLocation(shaderProgram, "uNormal")
+            anchorLoc = GLES20.glGetUniformLocation(shaderProgram, "uAnchor")
             slopeLoc = GLES20.glGetUniformLocation(shaderProgram, "uSlope")
-            touchYLoc = GLES20.glGetUniformLocation(shaderProgram, "uTouchY")
+            aspectLoc = GLES20.glGetUniformLocation(shaderProgram, "uAspect")
 
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
@@ -636,6 +670,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     }
 
     private fun trackBend(previous: Float, seconds: Float) {
+        flex.advance(1f - kotlin.math.exp(-12f * renderProgress), 34f, seconds)
         val speed = (abs(renderProgress - previous) / seconds).coerceAtMost(8f)
         bendSpeed += (speed - bendSpeed) * (1f - kotlin.math.exp(-seconds / .055f))
     }
@@ -663,15 +698,18 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         GLES20.glUniform1i(texLoc, 0)
         GLES20.glUniform1f(progLoc, p)
         GLES20.glUniform1f(dirLoc, renderDirection)
-        GLES20.glUniform1f(cylLoc, cylAxis)
-        GLES20.glUniform1f(radiusLoc, radius)
-        GLES20.glUniform1f(slopeLoc, foldSlope(p, origin, finger, aspect))
+        sheet.solve(grabX, origin, pinX, pinY, aspect, radius, p, grip, flex.position)
+        GLES20.glUniform1f(cylLoc, sheet.axis)
+        GLES20.glUniform1f(radiusLoc, sheet.radius)
+        GLES20.glUniform1f(slopeLoc, sheet.curvature)
+        GLES20.glUniform2f(normalLoc, sheet.nx, sheet.ny)
+        GLES20.glUniform2f(anchorLoc, sheet.anchorX, sheet.anchorY)
         GLES20.glUniform1f(pixelLoc, 1f / surfaceWidth.coerceAtLeast(1))
         GLES20.glUniform3f(paperLoc, paperColorR, paperColorG, paperColorB)
         val lightness = .213f * paperColorR + .715f * paperColorG + .072f * paperColorB
         GLES20.glUniform1f(lightLoc, lightness)
-        if (touchYLoc >= 0) {
-            GLES20.glUniform1f(touchYLoc, finger)
+        if (aspectLoc >= 0) {
+            GLES20.glUniform1f(aspectLoc, aspect)
         }
 
         quadBuffer.position(0)
@@ -714,7 +752,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             cylLoc = -1
             paperLoc = -1
             lightLoc = -1
-            touchYLoc = -1
+            aspectLoc = -1
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(
                     eglDisplay,
@@ -803,12 +841,14 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             uniform vec3 uPaperColor;
             uniform float uLight;
             uniform float uPixelX;
-            uniform float uTouchY;
+            uniform float uAspect;
             varying vec2 vUv;
 
             const float PI = 3.14159265;
             uniform float uRadius;
             uniform float uSlope;
+            uniform vec2 uNormal;
+            uniform vec2 uAnchor;
 
             vec2 mapUv(float localS, float y) {
                 float sx = clamp(localS, 0.0, 1.0);
@@ -830,17 +870,28 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     gl_FragColor = vec4(texture2D(uTexture, vUv).rgb, 1.0);
                     return;
                 }
-                float lx = (uDirection > 0.0) ? vUv.x : (1.0 - vUv.x);
-                float R = uRadius;
-                float anchor = mix(uTouchY, 0.5, smoothstep(0.08, 0.65, uProgress));
-                float cylX = uCylinderX + uSlope * (vUv.y - anchor);
+                // Invert each strip along its physical pull direction. Tangential
+                // distance is preserved, so the pinned strip passes through the touch.
+                vec2 point = vec2(uDirection > 0.0 ? vUv.x : 1.0 - vUv.x, vUv.y / uAspect);
+                vec2 n = uNormal;
+                float lx = dot(point, n);
+                float across = dot(point - uAnchor, vec2(-n.y, n.x));
+                float falloff = across * across / (0.28 + across * across);
+                float cylX = uCylinderX + uSlope * falloff;
+                float R = uRadius * (1.0 - 0.55 * uSlope * falloff);
+                // Clip against the top/bottom as well as the outer page edge.
+                float toX = (1.0 - point.x) / max(n.x, 0.000001);
+                float toY = (n.y > 0.0 ? 1.0 / uAspect - point.y : point.y) / max(abs(n.y), 0.000001);
+                float end = lx + min(toX, toY);
+                if (cylX >= end) {
+                    gl_FragColor = texture2D(uTexture, vUv);
+                    return;
+                }
 
                 // Exact C1-continuous rightmost physical boundary of the curled paper sheet
                 float halfPiArc = 0.5 * PI * R;
-                float fed = max(1.0 - cylX, 0.0);
-                float paperRightEdgeX = (cylX >= 1.0)
-                    ? 1.0
-                    : ((fed < halfPiArc) ? (cylX + R * sin(fed / R)) : (cylX + R));
+                float fed = max(end - cylX, 0.0);
+                float paperRightEdgeX = fed < halfPiArc ? cylX + R * sin(fed / R) : cylX + R;
 
                 // Project the same sheet onto both receivers. Until it folds back
                 // the free edge IS the silhouette and there is no contact shadow.
@@ -850,7 +901,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 float aa = 2.0 * uPixelX;
                 // sin(angle/2) is proportional to the square root of lift height.
                 float lift = 1.0 - exp(-5.0 * sin(0.5 * angle));
-                float strength = lift * smoothstep(-0.045, 0.045, paperRightEdgeX);
+                float strength = lift * (1.0 - smoothstep(0.94, 1.0, uProgress));
                 float heightFactor = clamp(R * (1.0 - cos(angle)) / 0.276, 0.0, 1.0);
                 vec4 shadow = vec4(0.0);
                 if (lx > paperRightEdgeX - aa) {
@@ -872,7 +923,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 float sinTheta = clamp(axisDist / R, 0.0, 1.0);
                 float theta = asin(sinTheta);
                 float frontS = cylX + R * theta - flatDist;
-                vec3 front = texture2D(uTexture, mapUv(frontS, vUv.y)).rgb;
+                vec2 frontUV = point + n * (frontS - lx);
+                vec3 front = texture2D(uTexture, mapUv(frontUV.x, frontUV.y * uAspect)).rgb;
                 float crease = 1.0 - 0.07 * exp(-flatDist / (60.0 * uPixelX))
                     * lift * (1.0 - smoothstep(0.0, 0.25, sinTheta));
                 float shade = 0.84 + 0.16 * cos(theta);
@@ -885,7 +937,8 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 float edgeDist = lx - freeEdge;
                 if (edgeDist > 0.0) {
                     float backS = cylX + R * (PI - theta) + flatDist;
-                    vec3 tex = texture2D(uTexture, mapUv(backS, vUv.y)).rgb;
+                    vec2 backUV = point + n * (backS - lx);
+                    vec3 tex = texture2D(uTexture, mapUv(backUV.x, backUV.y * uAspect)).rgb;
                     // backS decreases across the flap, mirroring ink exactly once.
                     float transmission = mix(0.055, 0.145, uLight) * (1.0 - 0.5 * sinTheta);
                     vec3 paperBack = mix(uPaperColor, tex, transmission);

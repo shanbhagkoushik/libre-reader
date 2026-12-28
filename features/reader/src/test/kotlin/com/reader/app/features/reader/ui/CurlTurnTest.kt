@@ -56,15 +56,19 @@ class CurlTurnTest {
     @Test
     fun cornerBendsMirrorAndReleaseNeverOvershoots() {
         assertTrue(curlRadius(5f) < curlRadius(0f))
-        val top = foldSlope(.1f, 0f, .1f, .6f)
-        assertTrue(top > 0f)
-        assertEquals(-top, foldSlope(.1f, 1f, .9f, .6f), .00001f)
-        assertEquals(0f, foldSlope(1f, 1f, .9f, .6f), 0f)
-        for (v in listOf(-2f, 1f, 6f)) {
-            val samples = (0..100).map { settleFraction(it / 100f, v) }
-            assertEquals(0f, samples.first(), 0f)
-            assertEquals(1f, samples.last(), 0f)
-            assertTrue(samples.zipWithNext().all { (a, b) -> b >= a })
+        val fold = SheetFold()
+        for (y in listOf(.02f, .5f, .98f)) for (aspect in listOf(.45f, 1.6f)) {
+            val targetY = .7f * y + .15f
+            fold.solve(.92f, y, .54f, targetY, aspect, .115f, .4f, 1f, 1f)
+            val distance = 2 * (.92f * fold.nx + y / aspect * fold.ny - fold.axis) -
+                PI.toFloat() * fold.radius
+            assertEquals(.54f, .92f - distance * fold.nx, .00001f)
+            assertEquals(targetY, y - distance * fold.ny * aspect, .00001f)
+        }
+        for (hz in listOf(60, 90, 120)) {
+            val spring = PaperSpring()
+            repeat(hz / 10) { spring.advance(1f, 30f, 1f / hz) }
+            assertEquals(.8008517f, spring.position, .00001f)
         }
     }
 
