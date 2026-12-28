@@ -74,6 +74,8 @@ fun HomeScreen(
     val allBooks by viewModel.allBooks.collectAsStateWithLifecycle()
 
     val isImporting by importViewModel.isImporting.collectAsStateWithLifecycle()
+    val stage by importViewModel.stage.collectAsStateWithLifecycle()
+    if (isImporting) com.reader.app.features.library.ui.components.ImportProgressDialog(stage, importViewModel::cancel)
     val importMessage by importViewModel.message.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showImportSheet by remember { mutableStateOf(false) }
@@ -435,7 +437,7 @@ private fun EmptyHomeHeroCard(
             style = LibreTextStyles.HeroBookTitle24.copy(color = palette.primaryText),
         )
         Text(
-            text = "Import any EPUB or PDF from your device. Everything stays offline and yours.",
+            text = "Import books and documents from your device. Everything stays offline and yours.",
             style = LibreTextStyles.Label14.copy(color = palette.secondaryText),
         )
         Spacer(modifier = Modifier.height(4.dp))

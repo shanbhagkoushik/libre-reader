@@ -70,14 +70,24 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
 
     fun cleared(): Action = if (phase == Phase.CLEARING) enter(Phase.DONE, Action.FINISH) else Action.NONE
 
-    private fun finishWithoutSurface() = if (decision == false) {
+    private fun finishWithoutSurface() = if (decision != true) {
         enter(Phase.RESTORING, Action.RESTORE)
     } else {
         enter(Phase.DONE, Action.FINISH)
     }
 
+    fun renderFailed(): Action = when {
+        phase != Phase.DESTINATION && phase != Phase.RESTORING -> Action.NONE
+        surfaceLost -> enter(Phase.DONE, Action.FINISH)
+        else -> enter(Phase.CLEARING, Action.CLEAR)
+    }
+
     fun unavailable(): Action {
         surfaceLost = true
+        // The destination was shown speculatively. Losing the surface ends
+        // an unfinished gesture, even if its destination is still loading.
+        if (phase == Phase.DESTINATION && decision == null) decision = false
+        queuedDelta = null
         return when (phase) {
             Phase.FIRST_FRAME -> when (decision) {
                 null -> enter(Phase.DIRECT, Action.NONE)

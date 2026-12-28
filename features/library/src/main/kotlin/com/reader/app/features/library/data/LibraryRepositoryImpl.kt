@@ -1,6 +1,7 @@
 package com.reader.app.features.library.data
 
 import com.reader.app.core.model.BookEntity
+import com.reader.app.features.library.model.seriesTitle
 import com.reader.app.core.model.CollectionEntity
 import com.reader.app.core.model.CollectionMemberEntity
 import com.reader.app.data.repository.BookRepository
@@ -67,13 +68,13 @@ class LibraryRepositoryImpl @Inject constructor(
 
         if (filterState.contentTypeFilter != ContentTypeFilter.ALL) {
             filtered = filtered.filter {
-                it.book.contentType == filterState.contentTypeFilter.contentType
+                filterState.contentTypeFilter.matches(it.book)
             }
         }
 
         filtered = when (filterState.readingStatusFilter) {
             ReadingStatusFilter.ALL -> filtered
-            ReadingStatusFilter.UNREAD -> filtered.filter { !it.hasProgress }
+            ReadingStatusFilter.UNREAD -> filtered.filter { it.isUnread }
             ReadingStatusFilter.IN_PROGRESS -> filtered.filter { it.hasProgress && !it.isFinished }
             ReadingStatusFilter.FINISHED -> filtered.filter { it.isFinished }
         }
@@ -94,7 +95,7 @@ class LibraryRepositoryImpl @Inject constructor(
             LibrarySortOption.AUTHOR -> filtered.sortedBy { it.book.sortAuthor.ifBlank { it.book.author } }
             LibrarySortOption.PROGRESS -> filtered.sortedByDescending { it.displayProgress }
             LibrarySortOption.DATE_ADDED -> filtered.sortedByDescending { it.book.creationDate }
-            LibrarySortOption.SERIES -> filtered.sortedBy { it.book.sequenceDisplayName }
+            LibrarySortOption.SERIES -> filtered.sortedWith(compareBy({ it.seriesTitle }, { it.book.sequenceNumber }))
         }
     }
 
@@ -267,19 +268,19 @@ class LibraryRepositoryImpl @Inject constructor(
 
     override suspend fun searchBooks(
         query: String,
-        contentTypeFilter: Int?,
+        contentTypeFilter: ContentTypeFilter?,
         readingStatusFilter: String?,
     ): SearchResult {
         val books = bookRepository.searchBooks(query).first()
         var filteredBooks = hydrateBooks(books)
 
         if (contentTypeFilter != null) {
-            filteredBooks = filteredBooks.filter { it.book.contentType == contentTypeFilter }
+            filteredBooks = filteredBooks.filter { contentTypeFilter.matches(it.book) }
         }
 
         if (!readingStatusFilter.isNullOrBlank() && readingStatusFilter != "ALL") {
             filteredBooks = when (readingStatusFilter) {
-                "UNREAD" -> filteredBooks.filter { !it.hasProgress }
+                "UNREAD" -> filteredBooks.filter { it.isUnread }
                 "IN_PROGRESS" -> filteredBooks.filter { it.hasProgress && !it.isFinished }
                 "FINISHED" -> filteredBooks.filter { it.isFinished }
                 else -> filteredBooks
@@ -328,7 +329,7 @@ class LibraryRepositoryImpl @Inject constructor(
                 .forEach { suggestions.add(SearchSuggestion(it, SuggestionType.TITLE)) }
             books.map { it.author }.filter { it.isNotBlank() }.distinct().take(5)
                 .forEach { suggestions.add(SearchSuggestion(it, SuggestionType.AUTHOR)) }
-            books.map { it.sequenceDisplayName }.filter { it.isNotBlank() }.distinct().take(5)
+            books.map { it.seriesTitle }.filter { it.isNotBlank() }.distinct().take(5)
                 .forEach { suggestions.add(SearchSuggestion(it, SuggestionType.SERIES)) }
             books.map { it.epubId }.filter { it.isNotBlank() }.distinct().take(3)
                 .forEach { suggestions.add(SearchSuggestion(it, SuggestionType.ISBN)) }
@@ -434,11 +435,7 @@ class LibraryRepositoryImpl @Inject constructor(
         for ((seriesId, seriesBooks) in seriesMap) {
             val sortedBooks = seriesBooks.sortedBy { it.sequenceNumber }
             val firstBook = sortedBooks.first()
-            val seriesName = if (firstBook.sequenceDisplayName.isNotBlank()) {
-                firstBook.sequenceDisplayName
-            } else {
-                firstBook.title
-            }
+            val seriesName = firstBook.seriesTitle
             val displayModels = hydrateBooks(sortedBooks)
             result.add(
                 SeriesModel(
@@ -448,7 +445,7 @@ class LibraryRepositoryImpl @Inject constructor(
                     totalBooks = displayModels.size,
                     readBooks = displayModels.count { it.isFinished },
                     inProgressBooks = displayModels.count { it.hasProgress && !it.isFinished },
-                    unreadBooks = displayModels.count { !it.hasProgress },
+                    unreadBooks = displayModels.count { it.isUnread },
                 )
             )
         }

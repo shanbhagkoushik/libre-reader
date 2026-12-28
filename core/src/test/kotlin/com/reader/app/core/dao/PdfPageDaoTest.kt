@@ -167,6 +167,18 @@ class PdfPageDaoTest {
         assertFalse(savedForDeleted)
     }
 
+    @Test
+    fun librarySearchUsesFts4AndAcceptsLiteralInput() = runTest {
+        insertPdfBook("algebra", 1)
+        val search = database.searchDao()
+        assertEquals("algebra", search.searchBooksOnce("alg").single().book.assetId)
+        assertTrue(search.searchBooksOnce("book").single().rank < 0)
+        for (query in listOf("OR", "NEAR/2", "(", "word-", "NOT", "\"")) {
+            search.searchBooksOnce(query)
+            search.searchAnnotationsOnce(query)
+        }
+    }
+
     private suspend fun insertPdfBook(assetId: String, pageCount: Int) {
         bookDao.insert(
             BookEntity(

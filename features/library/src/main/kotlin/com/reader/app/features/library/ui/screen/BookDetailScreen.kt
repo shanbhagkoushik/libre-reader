@@ -251,13 +251,13 @@ fun BookDetailContent(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        MetadataRow("Content type", book.contentTypeLabel)
+                        MetadataRow("Original format", book.contentTypeLabel)
                         MetadataRow("Pages", book.book.pageCount.toString())
                         if (book.book.genre.isNotBlank()) MetadataRow("Genre", book.book.genre)
                         if (book.book.seriesId.isNotBlank()) {
                             MetadataRow(
                                 "Series",
-                                book.book.sequenceDisplayName.ifBlank { book.book.seriesId },
+                                book.seriesTitle,
                             )
                         }
                         if (book.readingTimeDisplay.isNotBlank()) {

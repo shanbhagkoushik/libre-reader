@@ -29,14 +29,20 @@ class BookImportViewModel @Inject constructor(
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
 
+    private val _stage = MutableStateFlow("")
+    val stage: StateFlow<String> = _stage
+    private var job: kotlinx.coroutines.Job? = null
+
+    fun cancel() { job?.cancel() }
+
     fun import(uri: Uri) {
         if (_isImporting.value) return
 
-        viewModelScope.launch {
+        job = viewModelScope.launch {
             _isImporting.value = true
             try {
                 val result = try {
-                    bookImporter.import(uri)
+                    bookImporter.import(uri) { _stage.value = it }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -48,6 +54,7 @@ class BookImportViewModel @Inject constructor(
                 }
             } finally {
                 _isImporting.value = false
+                _stage.value = ""
             }
         }
     }

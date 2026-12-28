@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.Flow
  * SearchDao - Full-text search operations using FTS4 virtual tables.
  *
  * Provides search capabilities for books and annotations with:
- * - BM25 ranking for relevance scoring
+ * - FTS4 offsets ranking (four numbers per occurrence, negated for ascending order)
  * - Snippet extraction for highlighted results
  * - Combined search across both books and annotations
  * - Optional filtering by bookId for annotations
@@ -34,10 +34,10 @@ interface SearchDao {
      * Searches books using full-text search.
      *
      * Uses FTS4 MATCH operator with Porter stemming for relevance.
-     * Returns results ranked by BM25 score (lower is better).
+     * Returns results ranked by match count (lower is better).
      * Includes snippet showing matched terms in context.
      *
-     * @param query Search query string (supports FTS syntax: prefix*, NEAR, etc.)
+     * @param query Search query string (literal words with prefix matching)
      * @return Flow of search results with book entity, matched fields, snippet, and rank
      */
     @RawQuery(observedEntities = [BookEntity::class, BookSearchEntity::class])
@@ -48,15 +48,12 @@ interface SearchDao {
      * Automatically wraps query with wildcards for prefix matching.
      */
     fun searchBooks(query: String): Flow<List<BookSearchResult>> {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val sql = """
             SELECT
                 b.*,
-                bm25(books_fts) as rank,
+                CAST(-(length(offsets(books_fts)) - length(replace(offsets(books_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                 snippet(books_fts, '<mark>', '</mark>', '...', -1, 32) as snippet
             FROM books_fts
             JOIN books b ON b.id = books_fts.rowid
@@ -73,15 +70,12 @@ interface SearchDao {
      */
     @Transaction
     suspend fun searchBooksOnce(query: String, limit: Int = 50): List<BookSearchResult> {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val sql = """
             SELECT
                 b.*,
-                bm25(books_fts) as rank,
+                CAST(-(length(offsets(books_fts)) - length(replace(offsets(books_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                 snippet(books_fts, '<mark>', '</mark>', '...', -1, 32) as snippet
             FROM books_fts
             JOIN books b ON b.id = books_fts.rowid
@@ -105,7 +99,7 @@ interface SearchDao {
      *
      * Searches both selected_text and note_text fields.
      * Optionally filters by bookId (assetId).
-     * Returns results ranked by BM25 score with snippets.
+     * Returns results ranked by match count with snippets.
      *
      * @param query Search query string
      * @param bookId Optional book assetId to filter annotations
@@ -118,10 +112,7 @@ interface SearchDao {
      * Convenience method for annotation search with optional book filter.
      */
     fun searchAnnotations(query: String, bookId: String? = null): Flow<List<AnnotationSearchResult>> {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val sql = if (bookId != null && bookId.isNotBlank()) {
             """
@@ -129,7 +120,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -144,7 +135,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -169,10 +160,7 @@ interface SearchDao {
      */
     @Transaction
     suspend fun searchAnnotationsOnce(query: String, bookId: String? = null, limit: Int = 100): List<AnnotationSearchResult> {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val sql = if (bookId != null && bookId.isNotBlank()) {
             """
@@ -180,7 +168,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -195,7 +183,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -231,10 +219,7 @@ interface SearchDao {
         bookLimit: Int = 20,
         annotationLimit: Int = 30
     ): CombinedSearchResults {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         if (ftsQuery.isBlank()) {
             return CombinedSearchResults.empty(query)
@@ -262,12 +247,12 @@ interface SearchDao {
         }
     }
 
-    private fun sanitizeFtsQuery(query: String): String {
-        return query
-            .replace("\"", "\\\"")
-            .replace("'", "''")
-            .trim()
-    }
+    private fun terms(query: String) = Regex("""[\p{L}\p{M}\p{N}]+""")
+        .findAll(query).map { it.value }.take(64)
+
+    private fun prefixQuery(query: String) = terms(query).joinToString(" ") { "\"$it*\"" }
+
+    private fun literalPhrase(query: String) = terms(query).joinToString(" ", "\"", "\"")
 
     // ============================================================
     // Advanced Search: Phrase, NEAR, and Column-specific
@@ -277,12 +262,11 @@ interface SearchDao {
      * Searches for exact phrase match in books.
      */
     fun searchBooksExactPhrase(phrase: String): Flow<List<BookSearchResult>> {
-        val escapedPhrase = phrase.replace("\"", "\\\"")
-        val ftsQuery = "\"$escapedPhrase\""
+        val ftsQuery = literalPhrase(phrase)
         val sql = """
             SELECT
                 b.*,
-                bm25(books_fts) as rank,
+                CAST(-(length(offsets(books_fts)) - length(replace(offsets(books_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                 snippet(books_fts, '<mark>', '</mark>', '...', -1, 32) as snippet
             FROM books_fts
             JOIN books b ON b.id = books_fts.rowid
@@ -297,8 +281,7 @@ interface SearchDao {
      * Searches annotations for exact phrase match.
      */
     fun searchAnnotationsExactPhrase(phrase: String, bookId: String? = null): Flow<List<AnnotationSearchResult>> {
-        val escapedPhrase = phrase.replace("\"", "\\\"")
-        val ftsQuery = "\"$escapedPhrase\""
+        val ftsQuery = literalPhrase(phrase)
 
         val sql = if (bookId != null && bookId.isNotBlank()) {
             """
@@ -306,7 +289,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -321,7 +304,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -344,11 +327,11 @@ interface SearchDao {
      * Searches books with NEAR operator (proximity search).
      */
     fun searchBooksNear(term1: String, term2: String, distance: Int = 10): Flow<List<BookSearchResult>> {
-        val ftsQuery = "NEAR($term1, $term2, $distance)"
+        val ftsQuery = "${literalPhrase(term1)} NEAR/${distance.coerceAtLeast(0)} ${literalPhrase(term2)}"
         val sql = """
             SELECT
                 b.*,
-                bm25(books_fts) as rank,
+                CAST(-(length(offsets(books_fts)) - length(replace(offsets(books_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                 snippet(books_fts, '<mark>', '</mark>', '...', -1, 32) as snippet
             FROM books_fts
             JOIN books b ON b.id = books_fts.rowid
@@ -363,7 +346,7 @@ interface SearchDao {
      * Searches annotations with NEAR operator (proximity search).
      */
     fun searchAnnotationsNear(term1: String, term2: String, distance: Int = 10, bookId: String? = null): Flow<List<AnnotationSearchResult>> {
-        val ftsQuery = "NEAR($term1, $term2, $distance)"
+        val ftsQuery = "${literalPhrase(term1)} NEAR/${distance.coerceAtLeast(0)} ${literalPhrase(term2)}"
 
         val sql = if (bookId != null && bookId.isNotBlank()) {
             """
@@ -371,7 +354,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -386,7 +369,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -424,10 +407,7 @@ interface SearchDao {
      */
     @Transaction
     suspend fun countBookSearchResults(query: String): Int {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
         val sql = "SELECT COUNT(*) FROM books_fts WHERE books_fts MATCH ?"
         return countBookSearchResults(SimpleSQLiteQuery(sql, arrayOf(ftsQuery)))
     }
@@ -440,10 +420,7 @@ interface SearchDao {
      */
     @Transaction
     suspend fun countAnnotationSearchResults(query: String, bookId: String? = null): Int {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val sql = if (bookId != null && bookId.isNotBlank()) {
             "SELECT COUNT(*) FROM annotations_fts JOIN annotations a ON a.id = annotations_fts.rowid WHERE annotations_fts MATCH ? AND a.asset_id = ? AND a.is_deleted = 0"
@@ -466,10 +443,7 @@ interface SearchDao {
      * Searches books by specific column.
      */
     fun searchBooksByColumn(column: String, query: String): Flow<List<BookSearchResult>> {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val allowedColumns = setOf("title", "author", "genre", "series_id", "sequence_display_name", "asset_id")
         val searchColumn = if (column in allowedColumns) column else "title"
@@ -477,7 +451,7 @@ interface SearchDao {
         val sql = """
             SELECT
                 b.*,
-                bm25(books_fts) as rank,
+                CAST(-(length(offsets(books_fts)) - length(replace(offsets(books_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                 snippet(books_fts, '<mark>', '</mark>', '...', -1, 32) as snippet
             FROM books_fts
             JOIN books b ON b.id = books_fts.rowid
@@ -492,10 +466,7 @@ interface SearchDao {
      * Searches annotations by specific column.
      */
     fun searchAnnotationsByColumn(column: String, query: String, bookId: String? = null): Flow<List<AnnotationSearchResult>> {
-        val sanitizedQuery = sanitizeFtsQuery(query)
-        val ftsQuery = sanitizedQuery.split(" ")
-            .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
+        val ftsQuery = prefixQuery(query)
 
         val allowedColumns = setOf("selected_text", "note_text", "asset_id", "annotation_id")
         val searchColumn = if (column in allowedColumns) column else "selected_text"
@@ -506,7 +477,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid
@@ -521,7 +492,7 @@ interface SearchDao {
                     a.*,
                     b.title as book_title,
                     b.author as book_author,
-                    bm25(annotations_fts) as rank,
+                    CAST(-(length(offsets(annotations_fts)) - length(replace(offsets(annotations_fts), ' ', '')) + 1) / 4 AS REAL) as rank,
                     snippet(annotations_fts, '<mark>', '</mark>', '...', -1, 48) as snippet
                 FROM annotations_fts
                 JOIN annotations a ON a.id = annotations_fts.rowid

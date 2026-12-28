@@ -1,5 +1,6 @@
 package com.reader.app.features.library.data
 
+import com.reader.app.features.library.model.ContentTypeFilter
 import com.reader.app.core.model.BookEntity
 import com.reader.app.core.model.CollectionEntity
 import com.reader.app.core.model.ReadingProgressEntity
@@ -70,7 +71,7 @@ interface LibraryRepository {
     // Search operations
     suspend fun searchBooks(
         query: String,
-        contentTypeFilter: Int?,
+        contentTypeFilter: ContentTypeFilter?,
         readingStatusFilter: String?
     ): SearchResult
 

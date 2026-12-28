@@ -5,7 +5,6 @@ import androidx.lifecycle.viewModelScope
 import com.reader.app.features.library.data.LibraryRepository
 import com.reader.app.features.library.model.ContentTypeFilter
 import com.reader.app.features.library.model.ReadingStatusFilter
-import com.reader.app.features.library.model.SearchResult
 import com.reader.app.features.library.model.SearchSuggestion
 import com.reader.app.features.library.model.SearchUiState
 import com.reader.app.features.library.model.SuggestionType
@@ -14,6 +13,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 
 @HiltViewModel
@@ -36,9 +37,10 @@ class SearchViewModel @Inject constructor(
     private val _suggestions = MutableStateFlow<List<SearchSuggestion>>(emptyList())
     val suggestions: StateFlow<List<SearchSuggestion>> = _suggestions
 
+    private var activeSearch: Job? = null
+
     init {
         observeSuggestions()
-        loadRecentSearches()
     }
 
     private fun observeSuggestions() {
@@ -56,6 +58,10 @@ class SearchViewModel @Inject constructor(
     }
 
     fun setQuery(query: String) {
+        if (_query.value == query) return
+        activeSearch?.cancel()
+        _uiState.value = SearchUiState.Initial
+        _suggestions.value = emptyList()
         _query.value = query
     }
 
@@ -70,7 +76,8 @@ class SearchViewModel @Inject constructor(
     }
 
     fun performSearch() {
-        val currentQuery = _query.value
+        activeSearch?.cancel()
+        val currentQuery = _query.value.trim()
         if (currentQuery.isBlank()) {
             _uiState.value = SearchUiState.Initial
             return
@@ -78,40 +85,29 @@ class SearchViewModel @Inject constructor(
 
         _uiState.value = SearchUiState.Loading(currentQuery)
 
-        viewModelScope.launch {
+        activeSearch = viewModelScope.launch {
             try {
                 val result = repository.searchBooks(
                     currentQuery,
-                    _contentTypeFilter.value?.contentType,
+                    _contentTypeFilter.value,
                     _readingStatusFilter.value?.name,
                 )
                 _uiState.value = SearchUiState.Success(
                     result = result,
                     suggestions = _suggestions.value,
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.value = SearchUiState.Error(e.message ?: "Search failed", currentQuery)
             }
         }
     }
 
-    private fun loadRecentSearches() {
-        viewModelScope.launch {
-            val recent = repository.getRecentSearches(10)
-            val suggestions = recent.map { SearchSuggestion(it, SuggestionType.RECENT_SEARCH) }
-            _suggestions.value = suggestions
-            if (_uiState.value is SearchUiState.Initial) {
-                _uiState.value = SearchUiState.Success(
-                    result = SearchResult(
-                        query = "",
-                        books = emptyList(),
-                        collections = emptyList(),
-                        series = emptyList(),
-                        recentSearches = recent,
-                    ),
-                    suggestions = suggestions,
-                )
-            }
+    private suspend fun loadRecentSearches() {
+        val recent = repository.getRecentSearches(10)
+        if (_query.value.isBlank()) {
+            _suggestions.value = recent.map { SearchSuggestion(it, SuggestionType.RECENT_SEARCH) }
         }
     }
 

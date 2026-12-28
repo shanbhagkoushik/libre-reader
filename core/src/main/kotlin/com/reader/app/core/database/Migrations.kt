@@ -52,125 +52,19 @@ object Migrations {
         override fun migrate(database: SupportSQLiteDatabase) {
             Log.i(TAG, "Migration 3->4: Creating FTS4 virtual tables and triggers")
 
-            // Create books_fts virtual table using FTS4 with external content
-            database.execSQL("""
-                CREATE VIRTUAL TABLE books_fts USING fts4(
-                    title,
-                    author,
-                    description,
-                    genre,
-                    series,
-                    series_display_name,
-                    asset_id,
-                    content='books',
-                    content_rowid='id',
-                    tokenize=porter unicode61
-                );
-            """.trimIndent())
-
-            // Create annotations_fts virtual table using FTS4 with external content
-            database.execSQL("""
-                CREATE VIRTUAL TABLE annotations_fts USING fts4(
-                    selected_text,
-                    note_text,
-                    book_id,
-                    chapter_index,
-                    cfi_start,
-                    cfi_end,
-                    annotation_id,
-                    type,
-                    color,
-                    created_date,
-                    content='annotations',
-                    content_rowid='id',
-                    tokenize=porter unicode61
-                );
-            """.trimIndent())
-
-            // Create triggers to keep FTS tables in sync
-            createFtsTriggers(database)
-
-            // Populate FTS tables with existing data
-            populateFtsTables(database)
-
-            Log.i(TAG, "Migration 3->4: FTS4 tables created and populated successfully")
-        }
-
-        private fun createFtsTriggers(database: SupportSQLiteDatabase) {
-            // Book FTS triggers
-            database.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS books_fts_insert AFTER INSERT ON books BEGIN
-                    INSERT INTO books_fts(rowid, title, author, description, genre, series, series_display_name, asset_id)
-                    VALUES (new.id, new.title, new.author, '', new.genre, new.seriesId, new.sequenceDisplayName, new.assetId);
-                END;
-            """.trimIndent())
-
-            database.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS books_fts_update AFTER UPDATE ON books BEGIN
-                    UPDATE books_fts
-                    SET title = new.title,
-                        author = new.author,
-                        description = '',
-                        genre = new.genre,
-                        series = new.seriesId,
-                        series_display_name = new.sequenceDisplayName,
-                        asset_id = new.assetId
-                    WHERE rowid = new.id;
-                END;
-            """.trimIndent())
-
-            database.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS books_fts_delete AFTER DELETE ON books BEGIN
-                    DELETE FROM books_fts WHERE rowid = old.id;
-                END;
-            """.trimIndent())
-
-            // Annotation FTS triggers
-            database.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS annotations_fts_insert AFTER INSERT ON annotations BEGIN
-                    INSERT INTO annotations_fts(rowid, selected_text, note_text, book_id, chapter_index, cfi_start, cfi_end, annotation_id, type, color, created_date)
-                    VALUES (new.id, new.selectedText, new.noteText, new.assetId, new.chapterIndex, new.cfiStart, new.cfiEnd, new.annotationId, new.type, new.color, new.createdDate);
-                END;
-            """.trimIndent())
-
-            database.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS annotations_fts_update AFTER UPDATE ON annotations BEGIN
-                    UPDATE annotations_fts
-                    SET selected_text = new.selectedText,
-                        note_text = new.noteText,
-                        book_id = new.assetId,
-                        chapter_index = new.chapterIndex,
-                        cfi_start = new.cfiStart,
-                        cfi_end = new.cfiEnd,
-                        annotation_id = new.annotationId,
-                        type = new.type,
-                        color = new.color,
-                        created_date = new.createdDate
-                    WHERE rowid = new.id;
-                END;
-            """.trimIndent())
-
-            database.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS annotations_fts_delete AFTER DELETE ON annotations BEGIN
-                    DELETE FROM annotations_fts WHERE rowid = old.id;
-                END;
-            """.trimIndent())
-        }
-
-        private fun populateFtsTables(database: SupportSQLiteDatabase) {
-            // Populate books_fts from existing books
-            database.execSQL("""
-                INSERT INTO books_fts(rowid, title, author, description, genre, series, series_display_name, asset_id)
-                SELECT id, title, author, '', genre, seriesId, sequenceDisplayName, assetId
-                FROM books;
-            """.trimIndent())
-
-            // Populate annotations_fts from existing annotations
-            database.execSQL("""
-                INSERT INTO annotations_fts(rowid, selected_text, note_text, book_id, chapter_index, cfi_start, cfi_end, annotation_id, type, color, created_date)
-                SELECT id, selectedText, noteText, assetId, chapterIndex, cfiStart, cfiEnd, annotationId, type, color, createdDate
-                FROM annotations;
-            """.trimIndent())
+            // Keep the external-content tables and triggers identical to Room schema 4.
+            database.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `books_fts` USING FTS4(`title` TEXT NOT NULL, `author` TEXT NOT NULL, `genre` TEXT NOT NULL, `series_id` TEXT NOT NULL, `sequence_display_name` TEXT NOT NULL, `asset_id` TEXT NOT NULL, tokenize=porter unicode61, content=`books`)")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_books_fts_BEFORE_UPDATE BEFORE UPDATE ON `books` BEGIN DELETE FROM `books_fts` WHERE `docid`=OLD.`rowid`; END")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_books_fts_BEFORE_DELETE BEFORE DELETE ON `books` BEGIN DELETE FROM `books_fts` WHERE `docid`=OLD.`rowid`; END")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_books_fts_AFTER_UPDATE AFTER UPDATE ON `books` BEGIN INSERT INTO `books_fts`(`docid`, `title`, `author`, `genre`, `series_id`, `sequence_display_name`, `asset_id`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`author`, NEW.`genre`, NEW.`series_id`, NEW.`sequence_display_name`, NEW.`asset_id`); END")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_books_fts_AFTER_INSERT AFTER INSERT ON `books` BEGIN INSERT INTO `books_fts`(`docid`, `title`, `author`, `genre`, `series_id`, `sequence_display_name`, `asset_id`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`author`, NEW.`genre`, NEW.`series_id`, NEW.`sequence_display_name`, NEW.`asset_id`); END")
+            database.execSQL("INSERT INTO books_fts(books_fts) VALUES ('rebuild')")
+            database.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `annotations_fts` USING FTS4(`selected_text` TEXT NOT NULL, `note_text` TEXT NOT NULL, `asset_id` TEXT NOT NULL, `chapter_index` INTEGER NOT NULL, `cfi_start` TEXT NOT NULL, `cfi_end` TEXT NOT NULL, `annotation_id` TEXT NOT NULL, `type` INTEGER NOT NULL, `color` INTEGER NOT NULL, `created_date` INTEGER NOT NULL, tokenize=porter unicode61, content=`annotations`)")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_annotations_fts_BEFORE_UPDATE BEFORE UPDATE ON `annotations` BEGIN DELETE FROM `annotations_fts` WHERE `docid`=OLD.`rowid`; END")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_annotations_fts_BEFORE_DELETE BEFORE DELETE ON `annotations` BEGIN DELETE FROM `annotations_fts` WHERE `docid`=OLD.`rowid`; END")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_annotations_fts_AFTER_UPDATE AFTER UPDATE ON `annotations` BEGIN INSERT INTO `annotations_fts`(`docid`, `selected_text`, `note_text`, `asset_id`, `chapter_index`, `cfi_start`, `cfi_end`, `annotation_id`, `type`, `color`, `created_date`) VALUES (NEW.`rowid`, NEW.`selected_text`, NEW.`note_text`, NEW.`asset_id`, NEW.`chapter_index`, NEW.`cfi_start`, NEW.`cfi_end`, NEW.`annotation_id`, NEW.`type`, NEW.`color`, NEW.`created_date`); END")
+            database.execSQL("CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_annotations_fts_AFTER_INSERT AFTER INSERT ON `annotations` BEGIN INSERT INTO `annotations_fts`(`docid`, `selected_text`, `note_text`, `asset_id`, `chapter_index`, `cfi_start`, `cfi_end`, `annotation_id`, `type`, `color`, `created_date`) VALUES (NEW.`rowid`, NEW.`selected_text`, NEW.`note_text`, NEW.`asset_id`, NEW.`chapter_index`, NEW.`cfi_start`, NEW.`cfi_end`, NEW.`annotation_id`, NEW.`type`, NEW.`color`, NEW.`created_date`); END")
+            database.execSQL("INSERT INTO annotations_fts(annotations_fts) VALUES ('rebuild')")
         }
     }
 
