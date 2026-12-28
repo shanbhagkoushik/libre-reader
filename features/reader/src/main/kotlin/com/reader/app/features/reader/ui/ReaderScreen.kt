@@ -1323,7 +1323,7 @@ private fun EpubReader(
             host.onZoomChangedCallback = onZoomChanged
             host.setThemeColors(
                 backgroundArgb = palette.pageBackground.toArgb(),
-                paperSurfaceArgb = palette.surface.toArgb(),
+                paperSurfaceArgb = palette.pageBackground.toArgb(),
             )
             host.applyZoomCommand(zoomCommandScale, zoomCommandToken)
 
@@ -3228,7 +3228,7 @@ private fun PdfReader(
             view.updateMode(pageTurn)
             view.setThemeColors(
                 backgroundArgb = palette.pageBackground.toArgb(),
-                paperSurfaceArgb = palette.surface.toArgb(),
+                paperSurfaceArgb = palette.pageBackground.toArgb(),
             )
             view.applyZoomCommand(zoomCommandScale, zoomCommandToken)
             pageView.setPageBackgroundColor(palette.pageBackground.toArgb(), palette.outline.toArgb())
