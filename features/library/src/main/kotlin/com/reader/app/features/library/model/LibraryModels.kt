@@ -119,6 +119,13 @@ data class BookDisplayModel(
     val isFinished: Boolean
         get() = book.isFinished || (progress?.isFinished == true)
 
+    val isUnread: Boolean
+        get() = !isFinished && !hasProgress
+
+    // FictionBook stores the series title in seriesId and the volume in sequenceDisplayName.
+    val seriesTitle: String
+        get() = book.seriesTitle
+
     val hasProgress: Boolean
         get() = displayProgress > 0f
 
@@ -324,3 +331,9 @@ data class CollectionAction(
     val queryPredicate: String = "",
     val type: Int = CollectionEntity.TYPE_USER,
 )
+
+internal val BookEntity.seriesTitle: String
+    get() = when (BookFormat.ebookAt(path)) {
+        BookFormat.FB2, BookFormat.FBZ -> seriesId
+        else -> sequenceDisplayName.ifBlank { seriesId }
+    }

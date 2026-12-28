@@ -257,7 +257,7 @@ fun BookDetailContent(
                         if (book.book.seriesId.isNotBlank()) {
                             MetadataRow(
                                 "Series",
-                                book.book.sequenceDisplayName.ifBlank { book.book.seriesId },
+                                book.seriesTitle,
                             )
                         }
                         if (book.readingTimeDisplay.isNotBlank()) {

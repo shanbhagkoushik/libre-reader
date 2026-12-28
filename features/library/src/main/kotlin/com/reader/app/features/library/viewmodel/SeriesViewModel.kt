@@ -45,11 +45,7 @@ class SeriesViewModel @Inject constructor(
                                 flow.value = SeriesDetailUiState.Error("No books in series", seriesId)
                             } else {
                                 val firstBook = books.first()
-                                val seriesName = if (firstBook.book.sequenceDisplayName.isNotBlank()) {
-                                    firstBook.book.sequenceDisplayName
-                                } else {
-                                    firstBook.book.title
-                                }
+                                val seriesName = firstBook.seriesTitle
                                 val seriesModel = SeriesModel(
                                     seriesId = seriesId,
                                     seriesName = seriesName,
@@ -57,7 +53,7 @@ class SeriesViewModel @Inject constructor(
                                     totalBooks = books.size,
                                     readBooks = books.count { it.isFinished },
                                     inProgressBooks = books.count { it.hasProgress && !it.isFinished },
-                                    unreadBooks = books.count { !it.hasProgress },
+                                    unreadBooks = books.count { it.isUnread },
                                 )
                                 flow.value = SeriesDetailUiState.Success(seriesModel)
                             }
