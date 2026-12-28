@@ -32,6 +32,15 @@ class CurlTurnTest {
         assertNull(committed.takeNext())
     }
 
+    @Test
+    fun failedRenderReleasesOverlayAndIgnoresLatePresentation() {
+        val turn = CurlTurn(1, false)
+        show(turn)
+        assertEquals(Action.CLEAR, turn.renderFailed())
+        assertEquals(Action.NONE, turn.destinationPresented())
+        assertEquals(Action.FINISH, turn.cleared())
+    }
+
     private fun show(turn: CurlTurn) {
         assertEquals(Action.SHOW, turn.captured())
         assertEquals(Phase.FIRST_FRAME, turn.phase)

@@ -1902,8 +1902,15 @@ open class ReaderPageCurlHost(
             override fun onPreDraw(): Boolean {
                 val active = turn === current && current.phase == expected
                 if (active && (expected == CurlTurn.Phase.DESTINATION || expected == CurlTurn.Phase.RESTORING) &&
-                    reader is PdfPageView && !reader.hasCurrentBitmap()
-                ) return true // Rendering invalidates the view when the bitmap is installed.
+                    reader is PdfPageView
+                ) {
+                    if (reader.renderFailed) {
+                        viewTreeObserver.removeOnPreDrawListener(this)
+                        post { if (turn === current) dispatchCurl(current, current.renderFailed()) }
+                        return true
+                    }
+                    if (!reader.hasCurrentBitmap()) return true
+                }
                 viewTreeObserver.removeOnPreDrawListener(this)
                 if (active) {
                     if (Build.VERSION.SDK_INT >= 29 && isHardwareAccelerated) {
@@ -3228,7 +3235,7 @@ private class PdfPageView(context: Context) : View(context) {
     @Volatile
     private var bitmap: Bitmap? = null
     private var pageIndex = 0
-    private var renderGeneration = 0
+    @Volatile private var renderGeneration = 0
     private var bgColor: Int = Color.parseColor("#F7F2E7")
     private var borderColor: Int = Color.parseColor("#C9CEBF")
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -3237,24 +3244,24 @@ private class PdfPageView(context: Context) : View(context) {
         strokeWidth = resources.displayMetrics.density
     }
     private val destRect = RectF()
-    private val pageCache = object : LruCache<String, Bitmap>(3) {
-        override fun entryRemoved(
-            evicted: Boolean,
-            key: String,
-            oldValue: Bitmap,
-            newValue: Bitmap?,
-        ) {
-            if (oldValue !== bitmap && oldValue !== newValue && !oldValue.isRecycled) {
-                oldValue.recycle()
-            }
-        }
-    }
+    // Eviction only drops the cache reference. A posted frame may still own the bitmap.
+    private val pageCache = LruCache<String, Bitmap>(3)
+    private var pendingJump: Int? = null
+    private var displayedPage = -1
+    private var displayedKey: String? = null
+    var renderFailed = false
+        private set
 
     val pageIndexValue: Int get() = pageIndex
-    fun hasCurrentBitmap(): Boolean {
-        val displayed = bitmap ?: return false
-        return !displayed.isRecycled && pageCache.get(cacheKey(pageIndex, width, height)) === displayed
+    fun hasCurrentBitmap() = bitmap != null && displayedKey == cacheKey(pageIndex, width, height)
+
+    private fun display(page: Int, w: Int, h: Int, image: Bitmap) {
+        displayedPage = page
+        displayedKey = cacheKey(page, w, h)
+        bitmap = image
+        invalidate()
     }
+
     val pageCountValue: Int get() = pageCountCached
     var onPageChanged: (Int) -> Unit = {}
 
@@ -3269,35 +3276,30 @@ private class PdfPageView(context: Context) : View(context) {
 
     fun open(path: String, page: Int) {
         val generation = ++renderGeneration
-        val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         if (renderExecutor.isShutdown) return
         renderExecutor.execute {
-            synchronized(pdfLock) {
-                closePdfLocked()
-                try {
-                    val file = File(path)
-                    if (!file.isFile) return@execute
-                    descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                    renderer = PdfRenderer(descriptor!!)
-                    pageCountCached = renderer!!.pageCount
-                    if (pageCountCached <= 0) return@execute
-                    val clampedPage = page.coerceIn(0, pageCountCached - 1)
-                    val rendered = renderPageLocked(clampedPage, wHint, hHint)
-                    post {
-                        if (generation != renderGeneration) return@post
-                        pageIndex = clampedPage
-                        if (rendered != null) {
-                            bitmap = rendered
-                            invalidate()
-                        }
-                        onPageChanged(pageIndex)
-                        prefetchNeighbors(pageIndex, wHint, hHint, generation)
-                    }
-                } catch (e: Exception) {
-                    Log.w("PdfReader", "Unable to open PDF at $path", e)
-                    post { invalidate() }
+            val count = try {
+                synchronized(pdfLock) {
+                    closePdfLocked()
+                    val fd = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+                    descriptor = fd
+                    PdfRenderer(fd).also { renderer = it }.pageCount
                 }
+            } catch (e: Exception) {
+                Log.w("PdfReader", "Unable to open PDF", e)
+                0
+            }
+            post {
+                if (generation != renderGeneration) return@post
+                if (count <= 0) {
+                    android.widget.Toast.makeText(context, "Could not open PDF", android.widget.Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                // Publish count and chosen page together, after layout and any early jump.
+                pageCountCached = count
+                val target = pendingJump?.takeIf { it in 0 until count } ?: page.coerceIn(0, count - 1)
+                pendingJump = null
+                turnTo(target)
             }
         }
     }
@@ -3305,7 +3307,7 @@ private class PdfPageView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0 && pageCountCached > 0 && (w != oldw || h != oldh)) {
-            requestAsyncPageRender(pageIndex, notifyChange = false)
+            requestAsyncPageRender(pageIndex)
         }
     }
 
@@ -3338,38 +3340,51 @@ private class PdfPageView(context: Context) : View(context) {
 
     fun turnTo(next: Int) {
         val count = pageCountCached
+        if (count == 0) {
+            pendingJump = next
+            return
+        }
         if (next !in 0 until count) return
+        renderFailed = false
         pageIndex = next
         val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val cached = synchronized(pdfLock) { pageCache.get(cacheKey(next, wHint, hHint)) }
+        val cached = pageCache.get(cacheKey(next, wHint, hHint))
         if (cached != null && !cached.isRecycled) {
-            bitmap = cached
-            invalidate()
+            ++renderGeneration
+            display(next, wHint, hHint, cached)
             onPageChanged(pageIndex)
             prefetchNeighbors(next, wHint, hHint, renderGeneration)
             return
         }
         onPageChanged(pageIndex)
-        requestAsyncPageRender(next, notifyChange = false)
+        requestAsyncPageRender(next)
     }
 
-    private fun requestAsyncPageRender(targetPage: Int, notifyChange: Boolean) {
+    private fun requestAsyncPageRender(targetPage: Int) {
+        renderFailed = false
         val generation = ++renderGeneration
         val wHint = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val hHint = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         if (renderExecutor.isShutdown) return
         renderExecutor.execute {
+            if (generation != renderGeneration) return@execute
             val rendered = synchronized(pdfLock) {
                 renderPageLocked(targetPage, wHint, hHint)
             }
             post {
                 if (generation != renderGeneration || targetPage != pageIndex) return@post
-                if (rendered != null) {
-                    bitmap = rendered
+                if (rendered == null) {
+                    renderFailed = true
+                    if (displayedPage >= 0) {
+                        pageIndex = displayedPage
+                        onPageChanged(pageIndex)
+                    }
+                    android.widget.Toast.makeText(context, "Could not render PDF page", android.widget.Toast.LENGTH_SHORT).show()
                     invalidate()
+                    return@post
                 }
-                if (notifyChange) onPageChanged(pageIndex)
+                display(targetPage, wHint, hHint, rendered)
                 prefetchNeighbors(targetPage, wHint, hHint, generation)
             }
         }
@@ -3396,7 +3411,14 @@ private class PdfPageView(context: Context) : View(context) {
 
     private fun cacheKey(page: Int, wHint: Int, hHint: Int): String = "$page:${wHint}x$hHint"
 
-    private fun renderPageLocked(targetPage: Int, viewW: Int, viewH: Int): Bitmap? {
+    private fun renderPageLocked(targetPage: Int, viewW: Int, viewH: Int): Bitmap? = try {
+        renderPage(targetPage, viewW, viewH)
+    } catch (e: Exception) {
+        Log.w("PdfReader", "Could not render page $targetPage", e)
+        null
+    }
+
+    private fun renderPage(targetPage: Int, viewW: Int, viewH: Int): Bitmap? {
         val pdfRenderer = renderer ?: return null
         if (targetPage !in 0 until pdfRenderer.pageCount) return null
         val key = cacheKey(targetPage, viewW, viewH)
@@ -3411,7 +3433,7 @@ private class PdfPageView(context: Context) : View(context) {
                 viewH.toFloat() / page.height.coerceAtLeast(1),
             ) * 1.6f
             val maxEdgeScale = 2400f / max(page.width, page.height).coerceAtLeast(1)
-            val renderScale = min(baseScale, maxEdgeScale).coerceAtLeast(1f)
+            val renderScale = min(baseScale.coerceAtLeast(1f), maxEdgeScale)
 
             val targetW = (page.width * renderScale).roundToInt().coerceAtLeast(1)
             val targetH = (page.height * renderScale).roundToInt().coerceAtLeast(1)
@@ -3427,12 +3449,8 @@ private class PdfPageView(context: Context) : View(context) {
     }
 
     private fun closePdfLocked() {
-        val oldBitmap = bitmap
         bitmap = null
         pageCache.evictAll()
-        if (oldBitmap != null && !oldBitmap.isRecycled) {
-            oldBitmap.recycle()
-        }
         pageCountCached = 0
         runCatching { renderer?.close() }
         renderer = null

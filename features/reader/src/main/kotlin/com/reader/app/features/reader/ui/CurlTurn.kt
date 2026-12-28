@@ -76,6 +76,12 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
         enter(Phase.DONE, Action.FINISH)
     }
 
+    fun renderFailed(): Action = when {
+        phase != Phase.DESTINATION && phase != Phase.RESTORING -> Action.NONE
+        surfaceLost -> enter(Phase.DONE, Action.FINISH)
+        else -> enter(Phase.CLEARING, Action.CLEAR)
+    }
+
     fun unavailable(): Action {
         surfaceLost = true
         // The destination was shown speculatively. Losing the surface ends
