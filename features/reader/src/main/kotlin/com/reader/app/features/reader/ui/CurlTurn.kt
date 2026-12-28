@@ -100,3 +100,18 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
         }
     }
 }
+
+internal fun curlResponse(seconds: Float): Float =
+    1f - kotlin.math.exp(-seconds.coerceIn(0f, 0.1f) / 0.0146f)
+
+internal fun settleMillis(distance: Float, towardTarget: Float, tap: Boolean): Long {
+    if (tap) return 310L
+    val base = 115f + 215f * kotlin.math.sqrt(distance.coerceIn(0f, 1f))
+    return (base / (1f + 0.16f * towardTarget.coerceIn(-0.5f, 6f))).toLong().coerceIn(100, 355)
+}
+
+internal fun snapshotScale(w: Int, h: Int, lowMemory: Boolean): Float {
+    val edge = if (lowMemory) 1600f else 2880f
+    val pixels = if (lowMemory) 1_400_000f else 3_600_000f
+    return minOf(1f, edge / maxOf(w, h), kotlin.math.sqrt(pixels / w / h))
+}

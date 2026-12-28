@@ -120,6 +120,11 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     private var glChoreographer: Choreographer? = null
     private var vsyncScheduled = false
     private var renderMode = CurlRenderMode.IDLE
+    private var previousFrameNs = 0L
+    private var frameBudgetNs = 16_666_667L
+    private var frames = 0
+    private var missed = 0
+    private var tracing = false
     private var animStartProgress = 0f
     private var animTargetProgress = 1f
     private var animStartTimeNs = 0L
@@ -210,6 +215,12 @@ internal class OpenGLPageCurlTextureView(context: Context) :
 
     private fun onGlVsyncFrame(frameTimeNanos: Long) {
         if (!surfaceReady) return
+        val interval = if (previousFrameNs == 0L) frameBudgetNs else frameTimeNanos - previousFrameNs
+        previousFrameNs = frameTimeNanos
+        if (tracing) {
+            frames++
+            missed += ((interval + frameBudgetNs / 2) / frameBudgetNs - 1).coerceAtLeast(0).toInt()
+        }
         when (renderMode) {
             CurlRenderMode.IDLE -> return
 
@@ -219,12 +230,12 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                 renderProgress = if (abs(diff) < 0.0015f) {
                     target
                 } else {
-                    renderProgress + diff * 0.68f
+                    renderProgress + diff * curlResponse(interval * 1e-9f)
                 }
                 drawGlFrame()
                 if (abs(target - renderProgress) >= 0.0015f) {
                     scheduleVsyncOnGlThread()
-                }
+                } else previousFrameNs = 0L
             }
 
             CurlRenderMode.ANIMATED -> {
@@ -267,6 +278,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
         unavailable: () -> Unit,
     ) {
         cancelPendingGlAction()
+        val budget = (1e9 / (display?.refreshRate ?: 60f).coerceIn(24f, 240f)).toLong()
         val gen = ++curlGeneration
         isCurling = true
         renderProgress = 0f
@@ -288,6 +300,11 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             } else {
                 handler.post {
                     if (curlGeneration != gen) return@post
+                    previousFrameNs = 0L
+                    frameBudgetNs = budget
+                    frames = 0
+                    missed = 0
+                    tracing = Log.isLoggable(TAG, Log.DEBUG)
                     uploadSnapshotOnGlThread(snapshot, false)
                     if (hasUploadedTexture) {
                         textureUpdated = { if (gen == curlGeneration) presented() }
@@ -329,6 +346,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
     fun settleInteractiveCurl(
         completeTurn: Boolean,
         animatedTap: Boolean,
+        velocity: Float,
         onSettled: (completed: Boolean) -> Unit,
     ) {
         if (!isCurling) {
@@ -352,7 +370,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
             renderMode = CurlRenderMode.ANIMATED
             animStartProgress = renderProgress
             val distance = abs(target - animStartProgress)
-            val durationMs = if (animatedTap) 310L else (135L + (distance * 195f).toLong()).coerceIn(110L, 300L)
+            val durationMs = settleMillis(distance, if (completeTurn) velocity else -velocity, animatedTap)
             animTargetProgress = target
             animStartTimeNs = 0L
             animDurationNs = durationMs * 1_000_000L
@@ -377,6 +395,7 @@ internal class OpenGLPageCurlTextureView(context: Context) :
                     cleared()
                 }
             }
+            if (tracing) Log.d(TAG, "frames=$frames estimatedMissed=$missed budgetNs=$frameBudgetNs texture=${uploadedTexWidth}x$uploadedTexHeight")
             clearGlBufferOnGlThread()
         }
     }

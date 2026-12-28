@@ -1424,6 +1424,16 @@ open class ReaderPageCurlHost(
     }
     private val isCaptureInFlight get() = turn?.phase == CurlTurn.Phase.CAPTURING
     private var lastInteractiveProgress = 0f
+    private var dragSpeed = 0f
+    private var lastSampleMs = 0L
+    private val lowMemory = context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
+
+    private fun sampleDrag(progress: Float, time: Long) {
+        dragSpeed = smoothVelocity(dragSpeed, progress - lastInteractiveProgress, time - lastSampleMs)
+        lastSampleMs = time
+        lastInteractiveProgress = progress
+    }
+
     private var currentTouchYFraction = 0.58f
     private var activeSlideDelta = 0
     private var lastSlideDx = 0f
@@ -1583,6 +1593,8 @@ open class ReaderPageCurlHost(
                 isSlideDragging = false
                 isInteractiveCurlDragging = false
                 lastInteractiveProgress = 0f
+                lastSampleMs = event.eventTime
+                dragSpeed = 0f
                 activeSlideDelta = 0
                 lastSlideDx = 0f
                 super.dispatchTouchEvent(event)
@@ -1646,7 +1658,7 @@ open class ReaderPageCurlHost(
                         val signedDrag = if (turn?.delta == 1) (downX - event.x) else (event.x - downX)
                         val effectiveDrag = (signedDrag - touchSlop).coerceAtLeast(0f)
                         val p = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
-                        lastInteractiveProgress = p
+                        sampleDrag(p, event.eventTime)
                         currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
                         if (turn?.phase == CurlTurn.Phase.DRAGGING) {
                             curlView.updateCurlProgress(p, currentTouchYFraction)
@@ -1679,7 +1691,7 @@ open class ReaderPageCurlHost(
                                 isInteractiveCurlDragging = true
                                 val w = width.coerceAtLeast(1).toFloat()
                                 val effectiveDrag = (abs(totalDx) - touchSlop).coerceAtLeast(0f)
-                                lastInteractiveProgress = (effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f)
+                                sampleDrag((effectiveDrag / (w * 0.80f)).coerceIn(0.003f, 0.985f), event.eventTime)
                                 currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
                                 startCurl(delta, interactive = true)
                                 return true
@@ -1726,6 +1738,7 @@ open class ReaderPageCurlHost(
                     val shouldComplete = !canceled &&
                         (lastInteractiveProgress >= 0.14f || (lastInteractiveProgress >= 0.03f && flickSpeedPxPerSec > 380f))
                     currentTouchYFraction = (event.y / height.coerceAtLeast(1).toFloat()).coerceIn(0.15f, 0.85f)
+                    sampleDrag(lastInteractiveProgress, event.eventTime)
                     releaseCurl(shouldComplete)
                     return true
                 }
@@ -1862,7 +1875,7 @@ open class ReaderPageCurlHost(
                 val complete = action == CurlTurn.Action.COMPLETE
                 if (complete && motion == null) startFeedback(current.delta, fold = true)
                 if (!complete) stopFeedback(false)
-                curlView.settleInteractiveCurl(action == CurlTurn.Action.COMPLETE, current.playFullAnimation) {
+                curlView.settleInteractiveCurl(complete, !current.interactive, if (current.interactive) dragSpeed else 0f) {
                     stopFeedback(complete)
                     dispatchCurl(current, current.settled())
                 }
@@ -2031,9 +2044,7 @@ open class ReaderPageCurlHost(
     private fun obtainSnapshotBitmap(): Bitmap {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        val baseScale = 0.88f
-        val maxEdgeScale = 1800f / max(w, h).toFloat().coerceAtLeast(1f)
-        val captureScale = min(baseScale, maxEdgeScale).coerceIn(0.4f, 1f)
+        val captureScale = snapshotScale(w, h, lowMemory)
         val targetW = (w * captureScale).roundToInt().coerceAtLeast(1)
         val targetH = (h * captureScale).roundToInt().coerceAtLeast(1)
 

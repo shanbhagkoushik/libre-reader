@@ -41,6 +41,18 @@ class CurlTurnTest {
         assertEquals(Action.FINISH, turn.cleared())
     }
 
+    @Test
+    fun responseTracksTimeAndFlicksSettleFaster() {
+        for (hz in listOf(60, 90, 120)) {
+            var p = 0f
+            repeat(hz / 10) { p += (1f - p) * curlResponse(1f / hz) }
+            assertEquals(curlResponse(0.1f), p, 0.00001f)
+        }
+        assertTrue(settleMillis(.6f, 4f, false) < settleMillis(.6f, 0f, false))
+        assertEquals(1f, snapshotScale(1080, 2400, false), 0f)
+        assertTrue(snapshotScale(1440, 3200, true) <= .5f)
+    }
+
     private fun show(turn: CurlTurn) {
         assertEquals(Action.SHOW, turn.captured())
         assertEquals(Phase.FIRST_FRAME, turn.phase)
