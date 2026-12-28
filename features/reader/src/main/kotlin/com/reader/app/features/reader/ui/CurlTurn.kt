@@ -9,20 +9,26 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
         private set
     private var decision: Boolean? = if (interactive) null else true
     private var surfaceLost = false
-    private var queuedDelta: Int? = null
+    private val queued = ArrayDeque<Int>()
+    val canOverlap get() = phase == Phase.SETTLING && decision == true && !surfaceLost
+    val hasNext get() = queued.isNotEmpty()
+
+    fun transferPending(next: CurlTurn) {
+        while (queued.isNotEmpty()) next.queued.addLast(queued.removeFirst())
+    }
     var playFullAnimation = !interactive
         private set
 
     fun queueNext(delta: Int, progress: Float, explicitGesture: Boolean = false) {
-        // Buffer one intentional follow-up, even while capture or rendering is slow.
-        if (decision == true && !surfaceLost && phase != Phase.DONE && queuedDelta == null &&
-            (explicitGesture || (phase == Phase.SETTLING && progress >= 0.65f))
-        ) queuedDelta = delta
+        if (decision != true || surfaceLost || phase == Phase.DONE) return
+        if (explicitGesture || (phase == Phase.SETTLING && progress >= .65f)) {
+            if (queued.size < 4) queued.addLast(delta)
+        }
     }
 
     fun takeNext(): Int? {
-        if (phase != Phase.DONE) return null
-        return queuedDelta.also { queuedDelta = null }
+        if (phase != Phase.DONE && !canOverlap) return null
+        return queued.removeFirstOrNull()
     }
 
     private fun enter(next: Phase, action: Action): Action {
@@ -80,7 +86,7 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
     }
 
     fun renderFailed(): Action {
-        queuedDelta = null
+        queued.clear()
         return failureAction()
     }
 
@@ -95,7 +101,7 @@ internal class CurlTurn(val delta: Int, val interactive: Boolean) {
         // The destination was shown speculatively. Losing the surface ends
         // an unfinished gesture, even if its destination is still loading.
         if (phase == Phase.DESTINATION && decision == null) decision = false
-        queuedDelta = null
+        queued.clear()
         return when (phase) {
             Phase.FIRST_FRAME -> when (decision) {
                 null -> enter(Phase.DIRECT, Action.NONE)

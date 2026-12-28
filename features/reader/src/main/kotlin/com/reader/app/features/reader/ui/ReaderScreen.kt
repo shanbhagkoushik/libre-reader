@@ -1367,7 +1367,47 @@ open class ReaderPageCurlHost(
 
     var hasFloatingOverlay: Boolean = false
 
-    private val curlView = OpenGLPageCurlTextureView(context)
+    private var curlView = OpenGLPageCurlTextureView(context)
+    private var spare: OpenGLPageCurlTextureView? = null
+    private var outgoing: CurlTurn? = null
+    private var paperSurface = Color.WHITE
+    private var previousRate: Float? = null
+    private var requestedRate = 0f
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateRefreshRate()
+    }
+
+    private fun updateRefreshRate() {
+        if (!isAttachedToWindow) return
+        val window = context.findActivity()?.window ?: return
+        val attrs = window.attributes
+        if (turnMode == "Flip" && previousRate == null) {
+            val screen = display ?: return
+            val mode = screen.mode
+            val hz = screen.supportedModes.filter {
+                it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight
+            }.maxOfOrNull { it.refreshRate } ?: return
+            if (hz <= 60f || attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate != 0f) return
+            previousRate = attrs.preferredRefreshRate
+            requestedRate = hz
+            attrs.preferredRefreshRate = hz
+            window.attributes = attrs
+        } else if (turnMode != "Flip") restoreRate()
+    }
+
+    private fun restoreRate() {
+        val rate = previousRate ?: return
+        previousRate = null
+        val window = context.findActivity()?.window ?: return
+        val attrs = window.attributes
+        if (attrs.preferredRefreshRate == requestedRate) {
+            attrs.preferredRefreshRate = rate
+            window.attributes = attrs
+        }
+    }
+
     private var turnMode: String = normalizeMode(initialMode)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1516,11 +1556,15 @@ open class ReaderPageCurlHost(
     fun setThemeColors(backgroundArgb: Int, paperSurfaceArgb: Int) {
         backgroundColorArgb = backgroundArgb
         setBackgroundColor(backgroundArgb)
+        paperSurface = paperSurfaceArgb
         curlView.setPaperSurfaceColor(paperSurfaceArgb)
+        spare?.setPaperSurfaceColor(paperSurfaceArgb)
     }
 
     fun updateMode(mode: String) {
+        if (turnMode == normalizeMode(mode)) return
         turnMode = normalizeMode(mode)
+        updateRefreshRate()
     }
 
     fun applyZoomCommand(targetScale: Float, token: Int) {
@@ -1549,6 +1593,11 @@ open class ReaderPageCurlHost(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && turn?.canOverlap == true &&
+            !hasFloatingOverlay && turnMode == "Flip" && outgoing == null && turn?.hasNext == false
+        ) {
+            handOffSheet(checkNotNull(turn))
+        }
         // A second gesture can span the previous turn's clear callback.
         if (turn != null && !isInteractiveCurlDragging || followingGesture) {
             when (event.actionMasked) {
@@ -1833,8 +1882,41 @@ open class ReaderPageCurlHost(
         return super.dispatchTouchEvent(event)
     }
 
-    private fun startCurl(delta: Int, interactive: Boolean) {
+    // The destination is already live under the committed sheet. Keep its
+    // texture above the new page until its own final buffer has cleared.
+    private fun handOffSheet(current: CurlTurn) {
+        check(current.canOverlap && outgoing == null)
+        val old = curlView
+        val next = spare ?: OpenGLPageCurlTextureView(context).also {
+            it.setPaperSurfaceColor(paperSurface)
+            addView(it, 1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+        bringChildToFront(old)
+        stopFeedback(true)
+        outgoing = current
+        spare = old
+        curlView = next
+        turn = null
+    }
+
+    private fun outgoingDone(current: CurlTurn) {
+        if (outgoing !== current) return
+        outgoing = null
+        turn?.let { startBufferedTurn(it) }
+    }
+
+    private fun startBufferedTurn(current: CurlTurn) {
+        if (turn !== current || outgoing != null || !current.canOverlap || !current.hasNext ||
+            !isAttachedToWindow || hasFloatingOverlay || turnMode != "Flip") return
+        val delta = current.takeNext() ?: return
+        if (!canTurn(delta)) return
+        handOffSheet(current)
+        startCurl(delta, interactive = false, previous = current)
+    }
+
+    private fun startCurl(delta: Int, interactive: Boolean, previous: CurlTurn? = null) {
         val current = CurlTurn(delta, interactive)
+        previous?.transferPending(current)
         turn = current
         captureReaderAsync { snapshot ->
             if (turn !== current || !isAttachedToWindow) return@captureReaderAsync
@@ -1858,7 +1940,10 @@ open class ReaderPageCurlHost(
                 presented = {
                     afterPresentation(current) { dispatchCurl(current, current.firstFramePresented()) }
                 },
-                unavailable = { dispatchCurl(current, current.unavailable()) },
+                unavailable = {
+                    if (outgoing === current) outgoingDone(current)
+                    else dispatchCurl(current, current.unavailable())
+                },
             )
             CurlTurn.Action.ADVANCE, CurlTurn.Action.RESTORE -> {
                 val restoring = action == CurlTurn.Action.RESTORE
@@ -1879,10 +1964,20 @@ open class ReaderPageCurlHost(
                 val complete = action == CurlTurn.Action.COMPLETE
                 if (complete && motion == null) startFeedback(current.delta, fold = true)
                 if (!complete) stopFeedback(false)
-                curlView.settleInteractiveCurl(complete, !current.interactive, if (current.interactive) dragSpeed else 0f) {
-                    stopFeedback(complete)
-                    dispatchCurl(current, current.settled())
+                val layer = curlView
+                layer.settleInteractiveCurl(complete, !current.interactive, if (current.interactive) dragSpeed else 0f) {
+                    if (outgoing === current) {
+                        current.settled()
+                        layer.clearOverlay {
+                            current.cleared()
+                            outgoingDone(current)
+                        }
+                    } else if (turn === current) {
+                        stopFeedback(complete)
+                        dispatchCurl(current, current.settled())
+                    }
                 }
+                if (complete) startBufferedTurn(current)
             }
             CurlTurn.Action.CLEAR -> curlView.clearOverlay {
                 afterPresentation(current) { dispatchCurl(current, current.cleared()) }
@@ -1899,12 +1994,15 @@ open class ReaderPageCurlHost(
 
     private fun finishCurl() {
         stopFeedback(false)
-        val next = turn?.takeNext()
+        val previous = turn
+        val next = previous?.takeIf { it.phase == CurlTurn.Phase.DONE }?.takeNext()
         turn = null
         if (reader is EpubReaderView) reader.onCurlPageApplied = null
         isInteractiveCurlDragging = false
         if (next != null) postOnAnimation {
-            if (isAttachedToWindow && turn == null && turnMode == "Flip" && !hasFloatingOverlay) triggerAnimatedTurn(next)
+            if (isAttachedToWindow && turn == null && turnMode == "Flip" && !hasFloatingOverlay && canTurn(next)) {
+                startCurl(next, false, previous)
+            }
         }
     }
 
@@ -2095,7 +2193,7 @@ open class ReaderPageCurlHost(
         val bitmap = obtainSnapshotBitmap()
         val window = context.findActivity()?.window
         val decorView = window?.decorView
-        if (!hasFloatingOverlay &&
+        if (outgoing == null && !hasFloatingOverlay &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             window != null &&
             decorView != null &&
@@ -2137,6 +2235,8 @@ open class ReaderPageCurlHost(
     }
 
     override fun onDetachedFromWindow() {
+        restoreRate()
+        outgoing = null
         stopFeedback(false)
         mainHandler.removeCallbacksAndMessages(null)
         turn = null

@@ -86,7 +86,31 @@ class CurlTurnTest {
         turn.settled()
         turn.cleared()
         assertEquals(1, turn.takeNext())
+        assertEquals(-1, turn.takeNext())
         assertNull(turn.takeNext())
+    }
+
+    @Test
+    fun overlapHandsOffOnlyAfterTheDestinationIsReady() {
+        val first = CurlTurn(1, false)
+        first.queueNext(1, 0f, true)
+        first.queueNext(-1, 0f, true)
+        show(first)
+        assertNull(first.takeNext())
+        assertEquals(Action.COMPLETE, first.destinationPresented())
+        val second = CurlTurn(checkNotNull(first.takeNext()), false)
+        first.transferPending(second)
+        show(second)
+        assertEquals(Action.CLEAR, first.settled())
+        assertEquals(Action.FINISH, first.cleared())
+        assertEquals(Phase.DESTINATION, second.phase)
+        second.destinationPresented()
+        assertEquals(-1, second.takeNext())
+        val cancelled = CurlTurn(1, true)
+        show(cancelled)
+        cancelled.destinationPresented()
+        cancelled.release(false)
+        assertTrue(!cancelled.canOverlap)
     }
 
     private fun show(turn: CurlTurn) {
