@@ -177,7 +177,7 @@ fun SettingsHubScreen(
                     style = LibreTextStyles.Label16Medium.copy(color = palette.primaryText),
                 )
                 Text(
-                    text = "Version 0.5 Alpha",
+                    text = "Version ${com.reader.app.BuildConfig.VERSION_NAME}",
                     style = LibreTextStyles.Caption12.copy(color = palette.secondaryText),
                 )
             }

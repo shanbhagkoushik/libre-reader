@@ -13,8 +13,8 @@ android {
         applicationId = "com.reader.app"
         minSdk = rootProject.ext.get("minSdk") as Int
         targetSdk = rootProject.ext.get("targetSdk") as Int
-        versionCode = 5
-        versionName = "0.5 Alpha"
+        versionCode = 6
+        versionName = "0.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -30,6 +30,7 @@ android {
         freeCompilerArgs += listOf("-Xopt-in=kotlin.RequiresOptIn")
     }
     buildFeatures {
+        buildConfig = true
         compose = true
     }
     composeOptions {
